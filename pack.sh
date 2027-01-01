@@ -12,8 +12,8 @@ if [[ ! -d "$MODEL_DIR" ]]; then
 fi
 
 if [[ ! -x "$ROOT/build/agnes-pack" ]]; then
-  mkdir -p "$ROOT/build"
-  g++ -O3 -std=c++20 -march=native -pthread -I"$ROOT/src" "$ROOT/src/packer.cpp" -o "$ROOT/build/agnes-pack"
+  echo "ERROR: $ROOT/build/agnes-pack not found. Run ./build.sh first." >&2
+  exit 1
 fi
 
 exec "$ROOT/build/agnes-pack" --model-dir "$MODEL_DIR" --out-dir "$PACK_DIR" --threads "$THREADS" "$@"

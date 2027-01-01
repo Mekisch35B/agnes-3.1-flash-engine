@@ -2,6 +2,8 @@
 
 #include "engine.hpp"
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <string>
 
 namespace agnes {
@@ -19,6 +21,9 @@ private:
     AgnesEngine& engine_;
     int listen_fd_ = -1;
     std::atomic<bool> running_{false};
+    std::mutex clients_mu_;
+    std::condition_variable clients_cv_;
+    int active_clients_ = 0;
 
     void handle_client(int fd);
     void send_response(int fd, int status, const std::string& content_type, const std::string& body);

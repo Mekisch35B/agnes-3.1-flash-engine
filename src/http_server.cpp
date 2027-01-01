@@ -3,6 +3,7 @@
 #include "webui_html.hpp"
 
 #include <arpa/inet.h>
+#include <cctype>
 #include <cerrno>
 #include <cstdio>
 #include <cstring>
@@ -68,11 +69,20 @@ void HttpServer::wait_until_stopped() {
         }
         int one = 1;
         ::setsockopt(cfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        {
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            active_clients_++;
+        }
         std::thread([this, cfd]() {
             handle_client(cfd);
             ::close(cfd);
+            std::lock_guard<std::mutex> lk(clients_mu_);
+            if (--active_clients_ == 0) clients_cv_.notify_all();
         }).detach();
     }
+    // Wait for in-flight requests before the engine is destroyed.
+    std::unique_lock<std::mutex> lk(clients_mu_);
+    clients_cv_.wait(lk, [this] { return active_clients_ == 0; });
 }
 
 bool HttpServer::send_raw(int fd, const void* data, size_t n) {
@@ -279,7 +289,41 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
     if (stream) {
         send_sse_headers(fd);
         bool in_think = (eff != "off");
-        std::string tail_buf;
+        bool in_tool = false, had_tool = false;
+        int tool_index = 0;
+        std::string tool_buf;
+        auto emit_tool_call = [&](const ParsedToolCall& tc) {
+            JsonValue obj = JsonValue::make_obj();
+            obj["id"] = JsonValue::make_str(cid);
+            obj["object"] = JsonValue::make_str("chat.completion.chunk");
+            obj["created"] = JsonValue::make_num(static_cast<double>(created));
+            obj["model"] = JsonValue::make_str("agnes-3.1-flash");
+            JsonValue fn = JsonValue::make_obj();
+            fn["name"] = JsonValue::make_str(tc.name);
+            fn["arguments"] = JsonValue::make_str(tc.arguments_json);
+            JsonValue t = JsonValue::make_obj();
+            t["index"] = JsonValue::make_num(tool_index++);
+            t["id"] = JsonValue::make_str(tc.id);
+            t["type"] = JsonValue::make_str("function");
+            t["function"] = std::move(fn);
+            JsonValue tcs = JsonValue::make_arr();
+            tcs.arr_val.push_back(std::move(t));
+            JsonValue d = JsonValue::make_obj();
+            d["tool_calls"] = std::move(tcs);
+            JsonValue ch = JsonValue::make_obj();
+            ch["index"] = JsonValue::make_num(0);
+            ch["delta"] = std::move(d);
+            ch["finish_reason"] = JsonValue::make_null();
+            JsonValue chs = JsonValue::make_arr();
+            chs.arr_val.push_back(std::move(ch));
+            obj["choices"] = std::move(chs);
+            send_sse_event(fd, "", json_dump(obj));
+        };
+        auto emit_tool_xml = [&](const std::string& xml) {
+            auto p = AgnesMoeChatEncoder::parse_assistant_response(xml, false);
+            for (const auto& tc : p.tool_calls) emit_tool_call(tc);
+            if (!p.tool_calls.empty()) had_tool = true;
+        };
         auto emit_delta = [&](const std::string& r_delta, const std::string& c_delta, const char* finish, const GenerateStats* st_ptr = nullptr) {
             JsonValue obj = JsonValue::make_obj();
             obj["id"] = JsonValue::make_str(cid);
@@ -333,6 +377,26 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
                 return true;
             }
             if (tid == kTokThinkOpen) { in_think = true; return true; }
+            if (tid == kTokToolCallOpen) {
+                std::string rem = utf8_buf; utf8_buf.clear();
+                if (!rem.empty()) emit_delta(in_think ? rem : "", in_think ? "" : rem, nullptr);
+                in_tool = true;
+                tool_buf = "<tool_call>\n";
+                return true;
+            }
+            if (tid == kTokToolCallClose) {
+                if (in_tool) {
+                    tool_buf += "</tool_call>";
+                    emit_tool_xml(tool_buf);
+                    tool_buf.clear();
+                    in_tool = false;
+                }
+                return true;
+            }
+            if (in_tool) {
+                if (!engine_.tokenizer().is_special(tid)) tool_buf += engine_.tokenizer().decode_token(tid);
+                return true;
+            }
             if (engine_.tokenizer().is_special(tid)) return true;
             utf8_buf += engine_.tokenizer().decode_token(tid);
             std::string ready = flush_utf8(utf8_buf);
@@ -346,7 +410,11 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
             if (in_think) emit_delta(utf8_buf, "", nullptr);
             else emit_delta("", utf8_buf, nullptr);
         }
-        emit_delta("", "", st.finish_reason.c_str(), &st);
+        if (in_tool && !tool_buf.empty()) {
+            tool_buf += "</tool_call>";
+            emit_tool_xml(tool_buf);
+        }
+        emit_delta("", "", had_tool ? "tool_calls" : st.finish_reason.c_str(), &st);
         const char* done = "data: [DONE]\n\n";
         send_raw(fd, done, std::strlen(done));
         return;
@@ -832,18 +900,44 @@ void HttpServer::handle_client(int fd) {
         return;
     }
 
-    // Parse Content-Length
+    // Parse Content-Length (HTTP header names are case-insensitive).
     size_t content_len = 0;
-    size_t cl_pos = header.find("Content-Length:");
-    if (cl_pos == std::string::npos) cl_pos = header.find("content-length:");
-    if (cl_pos != std::string::npos) {
-        content_len = static_cast<size_t>(std::strtoull(header.c_str() + cl_pos + 15, nullptr, 10));
+    bool has_content_len = false;
+    {
+        size_t p = 0;
+        while (p < header.size()) {
+            size_t eol = header.find("\r\n", p);
+            if (eol == std::string::npos) eol = header.size();
+            std::string line = header.substr(p, eol - p);
+            p = (eol == header.size()) ? header.size() : eol + 2;
+            size_t colon = line.find(':');
+            if (colon == std::string::npos) continue;
+            std::string name = line.substr(0, colon);
+            for (char& ch : name) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            if (name == "content-length") {
+                const char* val = line.c_str() + colon + 1;
+                char* endp = nullptr;
+                unsigned long long n = std::strtoull(val, &endp, 10);
+                if (endp == val) {
+                    send_response(fd, 400, "application/json", "{\"error\":{\"message\":\"invalid Content-Length\"}}");
+                    return;
+                }
+                content_len = static_cast<size_t>(n);
+                has_content_len = true;
+                break;
+            }
+        }
+    }
+    if (has_content_len && content_len > (64ULL << 20)) {
+        send_response(fd, 400, "application/json", "{\"error\":{\"message\":\"request body too large\"}}");
+        return;
     }
     while (body.size() < content_len) {
         ssize_t r = ::recv(fd, tmp, std::min<size_t>(sizeof(tmp), content_len - body.size()), 0);
         if (r <= 0) break;
         body.append(tmp, static_cast<size_t>(r));
     }
+    if (content_len > 0 && body.size() > content_len) body.resize(content_len);
 
     // Built-in WebUI
     if (method == "GET" && (path == "/" || path == "/index.html")) {

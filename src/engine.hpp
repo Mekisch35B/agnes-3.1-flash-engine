@@ -385,7 +385,8 @@ private:
     bool init_expert_tiers(std::string* err);
     void reset_conversation_state();
     void snapshot_state(std::vector<uint8_t>& out) const;
-    void restore_state(const std::vector<uint8_t>& in);
+    bool restore_state(const std::vector<uint8_t>& in);
+    size_t state_bytes() const;
 
     const BlockQ8_0* tq8(const std::string& name, bool mtp = false) const;
     const float* tf32(const std::string& name, bool mtp = false) const;

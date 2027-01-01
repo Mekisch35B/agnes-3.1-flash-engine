@@ -35,11 +35,20 @@ if [ ! -d "$PACK_DIR" ]; then
 fi
 
 if [ -z "${NGRAM_PATH:-}" ]; then
-  if [ -f "$HOME/.cache/agnes/ngram.bin" ]; then
+  if [ -f "$PACK_DIR/ngram.bin" ]; then
+    NGRAM_PATH="$PACK_DIR/ngram.bin"
+  elif [ -f "${HOME:-}/.cache/agnes/ngram.bin" ]; then
     NGRAM_PATH="$HOME/.cache/agnes/ngram.bin"
   else
-    NGRAM_PATH="$PACK_DIR/ngram.bin"
+    echo "ERROR: ngram.bin not found in $PACK_DIR or ~/.cache/agnes." >&2
+    echo "Run ./pack.sh first, or set NGRAM_PATH=/path/to/ngram.bin." >&2
+    exit 1
   fi
+fi
+
+if [ ! -f "$NGRAM_PATH" ]; then
+  echo "ERROR: ngram file not found: $NGRAM_PATH" >&2
+  exit 1
 fi
 
 CHECK_HOST="$HOST"

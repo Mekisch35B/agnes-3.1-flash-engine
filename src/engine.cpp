@@ -561,7 +561,43 @@ void AgnesEngine::snapshot_state(std::vector<uint8_t>& out) const {
     std::memcpy(out.data() + off, h_logits_.data(), log_bytes);
 }
 
-void AgnesEngine::restore_state(const std::vector<uint8_t>& in) {
+size_t AgnesEngine::state_bytes() const {
+    size_t total = 0;
+    int max_groups = (cfg_.max_ctx + kIndexerCompressRatio - 1) / kIndexerCompressRatio;
+    size_t kv_bytes = static_cast<size_t>(cfg_.max_ctx) * kAttnKVDim * sizeof(__half);
+    size_t delta_bytes = static_cast<size_t>(kLinearNumVHeads) * kLinearHeadKDim * kLinearHeadVDim * sizeof(float);
+    size_t conv_bytes = static_cast<size_t>(kLinearConvDim) * (kLinearConvKernel - 1) * sizeof(float);
+    for (int l = 0; l < kNumLogicalLayers; ++l) {
+        if (!is_sparse_attn_layer(l)) {
+            total += delta_bytes + conv_bytes;
+        } else {
+            total += kv_bytes * 2
+                   + kIndexerCompressRatio * kIndexerHeadDim * sizeof(float)
+                   + kIndexerCompressRatio * 3 * sizeof(int)
+                   + static_cast<size_t>(max_groups) * kIndexerHeadDim * sizeof(float)
+                   + static_cast<size_t>(max_groups) * sizeof(float)
+                   + (kIndexerBudget / kIndexerCompressRatio) * sizeof(int)
+                   + sizeof(int);
+        }
+    }
+    total += static_cast<size_t>(kHcHiddenSize) * kPleConvStateLen * sizeof(float);
+    if (has_mtp_ && d_mtp_k_cache_) {
+        total += kv_bytes * 2
+               + kIndexerCompressRatio * kIndexerHeadDim * sizeof(float)
+               + kIndexerCompressRatio * 3 * sizeof(int)
+               + static_cast<size_t>(max_groups) * kIndexerHeadDim * sizeof(float)
+               + static_cast<size_t>(max_groups) * sizeof(float)
+               + (kIndexerBudget / kIndexerCompressRatio) * sizeof(int)
+               + sizeof(int);
+    }
+    total += h_logits_.size() * sizeof(float);
+    return total;
+}
+
+bool AgnesEngine::restore_state(const std::vector<uint8_t>& in) {
+    // Refuse a cache from a different context size or MTP layout instead of
+    // copying misaligned bytes. Caller then falls back to a normal prefill.
+    if (in.size() != state_bytes()) return false;
     size_t pos = 0;
     auto take = [&](void* d_ptr, size_t bytes) {
         if (pos + bytes > in.size()) return;
@@ -607,6 +643,7 @@ void AgnesEngine::restore_state(const std::vector<uint8_t>& in) {
         cudaMemcpyAsync(d_logits_, h_logits_.data(), log_bytes, cudaMemcpyHostToDevice, compute_stream_);
     }
     cudaStreamSynchronize(compute_stream_);
+    return true;
 }
 
 void AgnesEngine::reset_conversation_state() {
@@ -638,7 +675,7 @@ bool AgnesEngine::init_expert_tiers(std::string* err) {
     std::string exp_path = cfg_.pack_dir + "/experts.bin";
     experts_fd_ = ::open(exp_path.c_str(), O_RDONLY);
     if (experts_fd_ < 0) {
-        if (err) *err = "failed to open " + exp_path;
+        if (err) *err = "failed to open " + exp_path + " (run ./pack.sh to create the pack files)";
         return false;
     }
     if (!SafetensorsIndex::pread_fd(experts_fd_, 0, &exp_hdr_, sizeof(exp_hdr_)) ||
@@ -844,7 +881,10 @@ bool AgnesEngine::load(const EngineConfig& cfg, std::string* err) {
     }
 
     const std::string ngram_file = cfg_.ngram_path.empty() ? (cfg_.pack_dir + "/ngram.bin") : cfg_.ngram_path;
-    if (!ngram_.open(ngram_file, cfg_.ngram_cache_mb, err)) return false;
+    if (!ngram_.open(ngram_file, cfg_.ngram_cache_mb, err)) {
+        if (err) *err += " (run ./pack.sh to create ngram.bin)";
+        return false;
+    }
     std::printf("  N-gram store ready: RAM LRU cache=%zu MiB backed by %s.\n", cfg_.ngram_cache_mb, ngram_file.c_str());
 
     std::string vis_err;
@@ -1685,8 +1725,11 @@ int AgnesEngine::sample_token(const GenerateParams& params, uint64_t& rng_state)
     float rand_u = static_cast<float>(static_cast<double>(rng_state * 2685821657736338717ULL) /
                                       static_cast<double>(UINT64_MAX));
     apply_sampling_penalties(params);
+    float temperature = std::max(0.0f, params.temperature);
+    float top_p = std::min(1.0f, std::max(0.0f, params.top_p));
+    if (top_p <= 0.0f) top_p = 1.0f;
     int top_k = std::max(1, std::min(params.top_k > 0 ? params.top_k : 20, 128));
-    cu::sample_topk_topp(d_logits_, kVocabSize, params.temperature, top_k, params.top_p,
+    cu::sample_topk_topp(d_logits_, kVocabSize, temperature, top_k, top_p,
                          rand_u, d_argmax_, d_sample_v_, d_sample_i_, compute_stream_);
     // Pinned destination + event spin: cudaStreamSynchronize on a pageable copy
     // added ~1.3 ms of host wake-up latency per token.
@@ -1720,16 +1763,18 @@ GenerateStats AgnesEngine::generate(
         !cached_prefix_ids_.empty() && cached_state_.size() >= 1024 &&
         cached_prefix_ids_.size() <= static_cast<size_t>(n_prompt) &&
         std::equal(cached_prefix_ids_.begin(), cached_prefix_ids_.end(), prompt_ids.begin())) {
-        restore_state(cached_state_);
-        prefill_from = static_cast<int>(cached_prefix_ids_.size());
-        restored = true;
+        if (restore_state(cached_state_)) {
+            prefill_from = static_cast<int>(cached_prefix_ids_.size());
+            restored = true;
+        }
     }
     if (!restored && params.extra_image_embeds.empty() && params.image_token_positions.empty() &&
         !sys_prefix_ids_.empty() && !sys_prefix_state_.empty() &&
         sys_prefix_ids_.size() < static_cast<size_t>(n_prompt) &&
         std::equal(sys_prefix_ids_.begin(), sys_prefix_ids_.end(), prompt_ids.begin())) {
-        restore_state(sys_prefix_state_);
-        prefill_from = static_cast<int>(sys_prefix_ids_.size());
+        if (restore_state(sys_prefix_state_)) {
+            prefill_from = static_cast<int>(sys_prefix_ids_.size());
+        }
     }
 
     // 1. Prefill prompt tokens (updating KV/DeltaNet/PLE/indexer state)
@@ -1928,6 +1973,10 @@ bool AgnesEngine::load_prefix_cache(const std::string& path, std::string* err) {
               n_ids > 0 && n_ids < (1ULL << 24) && n_state > 0 && n_state < (1ULL << 34);
     std::vector<int> ids;
     std::vector<uint8_t> state;
+    if (ok && n_state != state_bytes()) {
+        if (err) *err = "prefix cache does not match this model/context: " + path;
+        return false;
+    }
     if (ok) {
         ids.resize(static_cast<size_t>(n_ids));
         state.resize(static_cast<size_t>(n_state));
@@ -1962,7 +2011,7 @@ JsonValue AgnesEngine::info_json() const {
     j["shared_block"] = JsonValue::make_str("layers 16-27 (3x damped passes, deduplicated 4 slots)");
     j["hybrid_attention"] = JsonValue::make_str("3x Gated DeltaNet + 1x Sparse Attention (2048 budget)");
     j["moe"] = JsonValue::make_str("Top-8 of 256 + 1 Shared Expert (Q4_G32 MSE-calibrated)");
-    j["ngram"] = JsonValue::make_str("20.48B params -> Q4_NG SSD-paged + RAM LRU cache");
+    j["ngram"] = JsonValue::make_str("20.48B params -> Q8_NG SSD-paged + RAM LRU cache");
     j["mtp_available"] = JsonValue::make_bool(has_mtp_);
     j["vision_available"] = JsonValue::make_bool(vision_.is_ready());
     return j;

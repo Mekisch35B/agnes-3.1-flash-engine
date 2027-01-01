@@ -208,6 +208,19 @@ the pipe problem returns `18 hours`, `2^10` vs `10^3` explanation is correct,
 the prime function is correct, and a weather tool request emits a valid
 `get_weather {"city":"Paris"}` tool call.
 
+## Round 3 fixes (portability and runtime)
+
+- **HTTP shutdown race**: detached request threads could still use the engine after `main()` saved the profile and destroyed it. `HttpServer` now counts active handlers and waits for them before shutdown.
+- **Prefix cache size validation**: `restore_state` copied bytes based on the current context size without checking the cached size. A cache from a different `--max-ctx` or MTP layout could misalign state. It now returns false on a size mismatch and the request falls back to a normal prefill; `load_prefix_cache` rejects such files too.
+- **HTTP `Content-Length`**: parsing was case-sensitive and had no size limit. It is now case-insensitive and rejects bodies over 64 MiB.
+- **OpenAI streaming tool calls**: streaming chat responses dropped `<tool_call>` tokens and sent XML as plain text. Streaming now emits `tool_calls` deltas and `finish_reason: "tool_calls"`, matching the non-streaming path.
+- **JSON parser**: raw control characters in strings are rejected (invalid JSON), and unpaired UTF-16 surrogates decode to U+FFFD instead of invalid UTF-8.
+- **Sampling input validation**: temperature, `top_p`, and `top_k` are clamped to valid ranges.
+- **Scripts**: `build.sh` now builds everything through CMake (one path, extra args are passed to CMake); `pack.sh` no longer compiles a second packer with `-march=native`; `start.sh` prefers the pack's `ngram.bin`, falls back to `~/.cache/agnes/ngram.bin`, and stops with a clear message if no ngram file exists.
+- **Info and errors**: `/api/info` now reports Q8_NG for the n-gram table, and missing pack files tell the user to run `./pack.sh`.
+
+**Verified:** built, ran `./build/agnes-tests` with `AGNES_MODEL_DIR` set (all tests passed), ran the real server on the RTX 4070 Super, and checked `/health`, `/v1/models`, `/api/info`, `/api/telemetry`, OpenAI chat (non-stream and stream), OpenAI tool calls (non-stream and stream), Anthropic messages (non-stream and stream), bad JSON (400), lowercase `content-length`, and clean SIGTERM shutdown with profile save.
+
 ## Design notes (not bugs, left unchanged)
 
 - **Tools block placement**: `AgnesMoeChatEncoder::encode` attaches the tools

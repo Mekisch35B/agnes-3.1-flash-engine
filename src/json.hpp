@@ -236,12 +236,22 @@ private:
                     case 't': out.push_back('\t'); break;
                     case 'u': {
                         uint32_t cp = parse_hex4();
-                        if (cp >= 0xD800 && cp <= 0xDBFF && end_ - p_ >= 2 && p_[0] == '\\' && p_[1] == 'u') {
-                            p_ += 2;
-                            uint32_t lo = parse_hex4();
-                            if (lo >= 0xDC00 && lo <= 0xDFFF) {
-                                cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                        if (cp >= 0xD800 && cp <= 0xDBFF) {
+                            if (end_ - p_ >= 2 && p_[0] == '\\' && p_[1] == 'u') {
+                                const char* save = p_;
+                                p_ += 2;
+                                uint32_t lo = parse_hex4();
+                                if (lo >= 0xDC00 && lo <= 0xDFFF) {
+                                    cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
+                                } else {
+                                    p_ = save;
+                                    cp = 0xFFFD;
+                                }
+                            } else {
+                                cp = 0xFFFD;
                             }
+                        } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                            cp = 0xFFFD;
                         }
                         append_utf8(cp, out);
                         break;
@@ -249,6 +259,7 @@ private:
                     default: throw std::runtime_error("invalid escape");
                 }
             } else {
+                if (static_cast<unsigned char>(c) < 0x20) throw std::runtime_error("control character in string");
                 out.push_back(c);
             }
         }

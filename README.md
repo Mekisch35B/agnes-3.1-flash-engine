@@ -1,6 +1,6 @@
 # Agnes-3.1-Flash Bare-Metal Inference Engine
 
-An ultra efficient bare-metal, zero-bloat C++20 + CUDA inference engine tailored specifically for **`Agnes-AI/Agnes-3.1-Flash`**, serving OpenAI, Anthropic, Responses, and Strata-parity APIs plus an embedded single-file WebUI on `http://127.0.0.1:8080`.
+An ultra efficient bare-metal, zero-bloat C++20 + CUDA inference engine tailored specifically for **`Agnes-AI/Agnes-3.1-Flash`**. It runs the full precision model, not a pre-quantized build: it starts from the original checkpoint and quantizes it internally. It serves OpenAI, Anthropic, Responses, and Strata-parity APIs plus an embedded single-file WebUI on `http://127.0.0.1:8080`.
 
 ## Requirements
 

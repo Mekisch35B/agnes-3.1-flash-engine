@@ -18,6 +18,11 @@ public:
     std::vector<int> tokenize_segment(const std::string& text, bool allow_special = false) const;
 
     std::string decode_token(int token_id) const;
+    const std::string& token_bytes(int token_id) const {
+        static const std::string kEmpty;
+        if (token_id < 0 || token_id >= static_cast<int>(id_to_bytes_.size())) return kEmpty;
+        return id_to_bytes_[token_id];
+    }
     std::string decode(const std::vector<int>& ids, bool skip_special = false) const;
 
     bool is_special(int token_id) const { return token_id >= num_base_tokens_ && token_id < vocab_size_; }

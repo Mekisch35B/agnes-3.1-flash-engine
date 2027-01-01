@@ -4,6 +4,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <string>
 
 namespace agnes {
 namespace cu {
@@ -71,6 +72,27 @@ void q4_g32_experts_gate_up(const ExpertTask* tasks, int n_exp, const float* x, 
 void q4_g32_experts_down(const ExpertTask* tasks, int n_exp, const float* inter_all, float* moe_out, int hidden, int inter, cudaStream_t s);
 void q4_g32_experts_gate_up_xq(const ExpertTask* tasks, int n_exp, const int8_t* xq, const float* dx, float* inter_all, int inter, int cols, cudaStream_t s);
 void q4_g32_experts_down_xq(const ExpertTask* tasks, int n_exp, const int8_t* xq, const float* dx, float* moe_out, int hidden, int inter, cudaStream_t s);
+
+// Batched quantized GEMV for prompt blocks: T activation rows share each weight row.
+// xq layout [T, cols] int8; dx layout [T, cols/32] float; y layout [T, rows] float.
+void quantize_x_q8_batch(const float* x, int cols, int T, int8_t* xq, float* dx, cudaStream_t s);
+void q8_0_gemv_xq_batch(const BlockQ8_0* W, const int8_t* xq, const float* dx, float* y,
+                        int rows, int cols, int T, cudaStream_t s);
+void q4_g32_gemv_xq_batch(const BlockQ4_G32* W, const int8_t* xq, const float* dx, float* y,
+                          int rows, int cols, int T, cudaStream_t s);
+// GPU self-test: batched GEMV matches the single-token path (T tokens, T <= 16).
+bool self_test_batched_gemv(int T, std::string* err);
+// Batched prompt helpers (T <= 8).
+constexpr int kPromptBatchMax = 8;
+void q4_g32_gate_up_silu2_xq_batch(const BlockQ4_G32* W_gate, const BlockQ4_G32* W_up,
+    const int8_t* xq, const float* dx, float* out_inter, int inter, int cols, int T, cudaStream_t s);
+void f32_gemv_batch(const float* W, const float* x, float* y, int rows, int cols, int T, cudaStream_t s);
+void q4_g32_experts_gate_up_xq_batch(const uint8_t* const* exp_ptrs, const int* csr_off,
+    const int* assign_tok, int n_exp, const int8_t* xq_batch, const float* dx_batch,
+    float* inter_all, int inter, int cols, cudaStream_t s);
+void q4_g32_experts_down_xq_batch(const uint8_t* const* exp_ptrs, const int* csr_off,
+    const int* assign_tok, const float* assign_w, int n_exp, const int8_t* xq_inter,
+    const float* dx_inter, float* moe_out, int hidden, int inter, cudaStream_t s);
 
 void f32_gemv(const float* W, const float* x, float* y, int rows, int cols, cudaStream_t s);
 
@@ -212,6 +234,9 @@ void apply_sampling_penalties(
 void sample_topk_topp(
     float* logits, int n, float temperature, int top_k, float top_p,
     float rand_u, int* out_idx, float* work_v, int* work_i, cudaStream_t s);
+
+// Grammar masking: set logits of disallowed tokens to -inf.
+void mask_logits_grammar(float* logits, const uint8_t* allowed, int n, cudaStream_t s);
 
 } // namespace cu
 } // namespace agnes

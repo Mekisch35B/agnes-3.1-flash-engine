@@ -1,5 +1,8 @@
 #include "chat_encoder.hpp"
 #include "common.hpp"
+#include "expert_reader.hpp"
+#include "json_grammar.hpp"
+#include "kernels.cuh"
 #include "mtp_gate.hpp"
 #include "multimodal.hpp"
 #include "ngram_store.hpp"
@@ -234,6 +237,122 @@ static void test_vision_cache() {
     std::printf("[PASS] Vision encode, image cache (URI + pixel hash) and unload\n");
 }
 
+static void test_expert_reader() {
+    const std::string path = "/tmp/agnes_test_experts.bin";
+    const uint64_t data_offset = 4096;
+    const uint64_t stride = 3 * 4096; // aligned
+    const uint64_t n_exp = 8;
+    std::vector<uint8_t> file(data_offset + n_exp * stride, 0xEE);
+    for (uint64_t e = 0; e < n_exp; ++e) {
+        for (uint64_t i = 0; i < stride; ++i) {
+            file[data_offset + e * stride + i] = static_cast<uint8_t>((e * 31 + i * 17) & 0xFF);
+        }
+    }
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        assert(f != nullptr);
+        assert(std::fwrite(file.data(), 1, file.size(), f) == file.size());
+        std::fclose(f);
+    }
+
+    // Parallel reads: submit all experts, then wait and verify each one.
+    {
+        ExpertReader r;
+        std::string err;
+        assert(r.open(path, data_offset, n_exp, stride, 3, 8, &err));
+        std::vector<int> reqs;
+        for (uint64_t e = 0; e < n_exp; ++e) reqs.push_back(r.request(e));
+        for (auto id : reqs) assert(id >= 0);
+        assert(r.request(n_exp) < 0); // out of range
+        for (uint64_t e = 0; e < n_exp; ++e) {
+            int id = reqs[e];
+            assert(r.wait(id));
+            const uint8_t* p = r.data(id);
+            assert(p != nullptr);
+            for (uint64_t i = 0; i < stride; ++i) {
+                assert(p[i] == file[data_offset + e * stride + i]);
+            }
+        }
+        for (auto id : reqs) r.release(id);
+        // After release the ring can be reused.
+        for (int round = 0; round < 2; ++round) {
+            for (uint64_t e = 0; e < n_exp; ++e) {
+                int id = r.request(e);
+                assert(id >= 0);
+                assert(r.wait(id));
+                assert(r.data(id)[0] == file[data_offset + e * stride]);
+                r.release(id);
+            }
+        }
+        r.close();
+    }
+
+    // Unaligned stride and offset must still read the exact bytes.
+    {
+        const uint64_t so = 1234;
+        const uint64_t ss = 5000;
+        const std::string p2 = "/tmp/agnes_test_experts2.bin";
+        std::vector<uint8_t> f2(so + 3 * ss, 0x11);
+        for (uint64_t i = 0; i < f2.size(); ++i) f2[i] = static_cast<uint8_t>((i * 7 + 3) & 0xFF);
+        FILE* f = std::fopen(p2.c_str(), "wb");
+        assert(f != nullptr);
+        assert(std::fwrite(f2.data(), 1, f2.size(), f) == f2.size());
+        std::fclose(f);
+        ExpertReader r;
+        std::string err;
+        assert(r.open(p2, so, 3, ss, 2, 4, &err));
+        int id = r.request(2);
+        assert(id >= 0 && r.wait(id));
+        const uint8_t* d = r.data(id);
+        for (uint64_t i = 0; i < ss; ++i) assert(d[i] == f2[so + 2 * ss + i]);
+        r.release(id);
+        r.close();
+        std::remove(p2.c_str());
+    }
+    std::remove(path.c_str());
+    std::printf("[PASS] ExpertReader (parallel preads, release reuse, unaligned offsets)\n");
+}
+
+static void test_batched_gemv() {
+    std::string err;
+    if (!cu::self_test_batched_gemv(8, &err)) {
+        std::printf("[FAIL] Batched quantized GEMV: %s\n", err.c_str());
+        assert(false);
+    }
+    std::printf("[PASS] Batched quantized GEMV (Q8/Q4, 8 tokens match single-token path)\n");
+}
+
+static void test_json_grammar() {
+    auto accepts = [](const char* s) {
+        agnes::JsonGrammar g;
+        g.reset();
+        return g.feed(s, std::strlen(s));
+    };
+    {
+        agnes::JsonGrammar g;
+        g.reset();
+        const char* parts[] = {"{\"a\":", " tru", "e, \"b\": [1, 2.5e-3, null]}"};
+        for (const char* p : parts) assert(g.feed(p, std::strlen(p)));
+        assert(g.complete());
+    }
+    {
+        agnes::JsonGrammar g;
+        g.reset();
+        const char* s = "123";
+        assert(g.feed(s, std::strlen(s)));
+        assert(g.can_end());
+    }
+    assert(accepts("42") && accepts("\"text\"") && accepts("[]") && accepts("{}"));
+    assert(!accepts("{\"a\": }"));
+    assert(!accepts("[1,]"));
+    assert(!accepts("{a:1}"));
+    assert(!accepts("01"));
+    assert(!accepts("truX"));
+    { agnes::JsonGrammar g; g.reset(); const char* s = "\"unterminated"; assert(g.feed(s, std::strlen(s))); assert(!g.complete()); assert(!g.can_end()); }
+    { agnes::JsonGrammar g; g.reset(); assert(!g.complete()); assert(g.can_end() == false); }
+    std::printf("[PASS] JSON grammar prefix validator\n");
+}
+
 int main() {
     std::printf("=== Agnes-3.1-Flash Engine Unit Tests ===\n");
     test_layer_mapping();
@@ -243,6 +362,9 @@ int main() {
     test_image_positions();
     test_image_decode();
     test_vision_cache();
+    test_expert_reader();
+    test_batched_gemv();
+    test_json_grammar();
     std::printf("All tests passed!\n");
     return 0;
 }

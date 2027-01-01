@@ -3,6 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
+#include <vector>
+#include <string>
 #include <cuda_fp16.h>
 
 namespace agnes {
@@ -1975,6 +1978,419 @@ void sample_topk_topp(
     if (k < 1) k = 1;
     k_topk_partial<<<kCandBlocks, 256, 0, s>>>(logits, n, k, work_v, work_i);
     k_topk_merge<<<1, 256, 0, s>>>(work_v, work_i, kCandBlocks * kCandK, k, 1.0f / temperature, top_p, rand_u, out_idx);
+}
+
+// ---------------------------------------------------------------------------
+// Batched quantize + quantized GEMV for prompt blocks (item: batched prefill).
+// T activation rows share each weight block, cutting weight memory traffic by T.
+// ---------------------------------------------------------------------------
+constexpr int kMaxGemvBatch = 16;
+
+__global__ void k_xquant_batch(const float* __restrict__ x, int nb, int cols,
+                               int8_t* __restrict__ xq, float* __restrict__ dx) {
+    int idx = blockIdx.x;
+    int t = idx / nb;
+    int b = idx % nb;
+    int lane = threadIdx.x & 31;
+    float v = x[static_cast<size_t>(t) * cols + b * 32 + lane];
+    float amax = fabsf(v);
+    #pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_down_sync(0xFFFFFFFFu, amax, o));
+    amax = __shfl_sync(0xFFFFFFFFu, amax, 0);
+    float d = amax / 127.0f;
+    float id = d > 0.0f ? 1.0f / d : 0.0f;
+    int q = __float2int_rn(v * id);
+    q = max(-127, min(127, q));
+    xq[static_cast<size_t>(t) * cols + b * 32 + lane] = static_cast<int8_t>(q);
+    if (lane == 0) dx[static_cast<size_t>(t) * nb + b] = d;
+}
+
+void quantize_x_q8_batch(const float* x, int cols, int T, int8_t* xq, float* dx, cudaStream_t s) {
+    if (T <= 0) return;
+    int nb = cols / 32;
+    k_xquant_batch<<<T * nb, 32, 0, s>>>(x, nb, cols, xq, dx);
+}
+
+__global__ void k_q8_dp4a_gemv_batch(
+    const BlockQ8_0* __restrict__ W, const int8_t* __restrict__ xq, const float* __restrict__ dx,
+    float* __restrict__ y, int rows, int nb_per_row, int T) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows) return;
+    const BlockQ8_0* wrow = W + static_cast<size_t>(row) * nb_per_row;
+    float acc[kMaxGemvBatch];
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int b = lane; b < nb_per_row; b += 32) {
+        const BlockQ8_0& blk = wrow[b];
+        const uint8_t* q = reinterpret_cast<const uint8_t*>(blk.qs);
+        uint32_t w[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const uint16_t* q16 = reinterpret_cast<const uint16_t*>(q + 4 * i);
+            w[i] = static_cast<uint32_t>(q16[0]) | (static_cast<uint32_t>(q16[1]) << 16);
+        }
+        float bd = fp16_bits_to_f32(blk.d);
+        for (int t = 0; t < T; ++t) {
+            const int8_t* xt = xq + static_cast<size_t>(t) * nb_per_row * 32 + b * 32;
+            const uint32_t* xw = reinterpret_cast<const uint32_t*>(xt);
+            int ia = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ia = __dp4a(static_cast<int>(w[i]), static_cast<int>(xw[i]), ia);
+            acc[t] += static_cast<float>(ia) * dx[static_cast<size_t>(t) * nb_per_row + b] * bd;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        float a = warp_reduce_sum(acc[t]);
+        if (lane == 0) y[static_cast<size_t>(t) * rows + row] = a;
+    }
+}
+
+void q8_0_gemv_xq_batch(const BlockQ8_0* W, const int8_t* xq, const float* dx, float* y,
+                        int rows, int cols, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    int blocks = (rows + 3) / 4;
+    k_q8_dp4a_gemv_batch<<<blocks, 128, 0, s>>>(W, xq, dx, y, rows, cols / 32, T);
+}
+
+__global__ void k_q4_dp4a_gemv_batch(
+    const BlockQ4_G32* __restrict__ W, const int8_t* __restrict__ xq, const float* __restrict__ dx,
+    float* __restrict__ y, int rows, int nb_per_row, int T) {
+    int warp_id = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int row = blockIdx.x * 4 + warp_id;
+    if (row >= rows) return;
+    const BlockQ4_G32* wrow = W + static_cast<size_t>(row) * nb_per_row;
+    float acc[kMaxGemvBatch];
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+    for (int b = lane; b < nb_per_row; b += 32) {
+        const BlockQ4_G32& blk = wrow[b];
+        const uint8_t* q = blk.qs;
+        uint32_t pw[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) pw[i] = q4_pack_signed_pair(q[2 * i], q[2 * i + 1]);
+        float bd = fp16_bits_to_f32(blk.d);
+        for (int t = 0; t < T; ++t) {
+            const int8_t* xt = xq + static_cast<size_t>(t) * nb_per_row * 32 + b * 32;
+            const uint32_t* xw = reinterpret_cast<const uint32_t*>(xt);
+            int ia = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ia = __dp4a(static_cast<int>(pw[i]), static_cast<int>(xw[i]), ia);
+            acc[t] += static_cast<float>(ia) * dx[static_cast<size_t>(t) * nb_per_row + b] * bd;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        float a = warp_reduce_sum(acc[t]);
+        if (lane == 0) y[static_cast<size_t>(t) * rows + row] = a;
+    }
+}
+
+void q4_g32_gemv_xq_batch(const BlockQ4_G32* W, const int8_t* xq, const float* dx, float* y,
+                          int rows, int cols, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    int blocks = (rows + 3) / 4;
+    k_q4_dp4a_gemv_batch<<<blocks, 128, 0, s>>>(W, xq, dx, y, rows, cols / 32, T);
+}
+
+bool self_test_batched_gemv(int T, std::string* err) {
+    int dev_count = 0;
+    if (cudaGetDeviceCount(&dev_count) != cudaSuccess || dev_count <= 0) {
+        cudaGetLastError();
+        return true; // no GPU: nothing to test
+    }
+    if (T < 1 || T > kMaxGemvBatch) {
+        if (err) *err = "T out of range";
+        return false;
+    }
+    const int rows = 37, cols = 64;
+    const int nb = cols / 32;
+    auto fail = [&](const char* what) -> bool {
+        if (err) *err = what;
+        cudaGetLastError();
+        return false;
+    };
+    uint64_t seed = 0x123456789ABCDEF0ULL;
+    auto rnd = [&]() -> float {
+        seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<float>(static_cast<int32_t>(seed >> 33)) / 2147483648.0f;
+    };
+    std::vector<float> h_x(static_cast<size_t>(T) * cols);
+    for (float& v : h_x) v = rnd();
+    std::vector<BlockQ8_0> h_q8(static_cast<size_t>(rows) * nb);
+    std::vector<BlockQ4_G32> h_q4(static_cast<size_t>(rows) * nb);
+    for (int r = 0; r < rows; ++r) {
+        for (int b = 0; b < nb; ++b) {
+            float src[32];
+            for (int i = 0; i < 32; ++i) src[i] = rnd() * 0.5f;
+            quantize_block_q8_0(src, h_q8[static_cast<size_t>(r) * nb + b]);
+            quantize_block_q4_g32(src, h_q4[static_cast<size_t>(r) * nb + b], true);
+        }
+    }
+    BlockQ8_0* d_q8 = nullptr; BlockQ4_G32* d_q4 = nullptr;
+    float* d_x = nullptr; int8_t* d_xq = nullptr; float* d_dx = nullptr;
+    float* d_yb8 = nullptr; float* d_yr8 = nullptr; float* d_yb4 = nullptr; float* d_yr4 = nullptr;
+    const size_t xq_bytes = static_cast<size_t>(T) * cols;
+    const size_t dx_count = static_cast<size_t>(T) * nb;
+    const size_t y_count = static_cast<size_t>(T) * rows;
+    bool ok = true;
+    ok = ok && cudaMalloc(&d_q8, h_q8.size() * sizeof(BlockQ8_0)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_q4, h_q4.size() * sizeof(BlockQ4_G32)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_x, h_x.size() * sizeof(float)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_xq, xq_bytes) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_dx, dx_count * sizeof(float)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_yb8, y_count * sizeof(float)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_yr8, y_count * sizeof(float)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_yb4, y_count * sizeof(float)) == cudaSuccess;
+    ok = ok && cudaMalloc(&d_yr4, y_count * sizeof(float)) == cudaSuccess;
+    if (ok) {
+        ok = cudaMemcpy(d_q8, h_q8.data(), h_q8.size() * sizeof(BlockQ8_0), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_q4, h_q4.data(), h_q4.size() * sizeof(BlockQ4_G32), cudaMemcpyHostToDevice) == cudaSuccess &&
+             cudaMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+    if (ok) {
+        quantize_x_q8_batch(d_x, cols, T, d_xq, d_dx, 0);
+        q8_0_gemv_xq_batch(d_q8, d_xq, d_dx, d_yb8, rows, cols, T, 0);
+        q4_g32_gemv_xq_batch(d_q4, d_xq, d_dx, d_yb4, rows, cols, T, 0);
+        for (int t = 0; t < T; ++t) {
+            const int8_t* xqt = d_xq + static_cast<size_t>(t) * cols;
+            const float* dxt = d_dx + static_cast<size_t>(t) * nb;
+            q8_0_gemv_xq(d_q8, xqt, dxt, d_yr8 + static_cast<size_t>(t) * rows, rows, cols, 0);
+            q4_g32_gemv_xq(d_q4, xqt, dxt, d_yr4 + static_cast<size_t>(t) * rows, rows, cols, 0);
+        }
+        ok = cudaDeviceSynchronize() == cudaSuccess;
+    }
+    if (ok) {
+        std::vector<float> yb8(y_count), yr8(y_count), yb4(y_count), yr4(y_count);
+        ok = cudaMemcpy(yb8.data(), d_yb8, y_count * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(yr8.data(), d_yr8, y_count * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(yb4.data(), d_yb4, y_count * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess &&
+             cudaMemcpy(yr4.data(), d_yr4, y_count * sizeof(float), cudaMemcpyDeviceToHost) == cudaSuccess;
+        if (ok) {
+            for (size_t i = 0; i < y_count; ++i) {
+                float a8 = std::fabs(yb8[i] - yr8[i]);
+                float a4 = std::fabs(yb4[i] - yr4[i]);
+                if (a8 > 1e-4f || a4 > 1e-4f) ok = false;
+            }
+            if (!ok) {
+                if (err) *err = "batched GEMV differs from single-token GEMV";
+            }
+        }
+    }
+    if (d_q8) cudaFree(d_q8);
+    if (d_q4) cudaFree(d_q4);
+    if (d_x) cudaFree(d_x);
+    if (d_xq) cudaFree(d_xq);
+    if (d_dx) cudaFree(d_dx);
+    if (d_yb8) cudaFree(d_yb8);
+    if (d_yr8) cudaFree(d_yr8);
+    if (d_yb4) cudaFree(d_yb4);
+    if (d_yr4) cudaFree(d_yr4);
+    if (!ok && (err == nullptr || err->empty())) fail("batched GEMV self-test CUDA error");
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Batched gate/up, f32 GEMV and grouped experts for chunked prompt prefill (T <= 8).
+// ---------------------------------------------------------------------------
+__global__ void k_q4_dp4a_gate_up2_batch(
+    const BlockQ4_G32* __restrict__ W_gate, const BlockQ4_G32* __restrict__ W_up,
+    const int8_t* __restrict__ xq, const float* __restrict__ dx,
+    float* __restrict__ out_inter, int inter, int nb_per_row, int T) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= inter) return;
+    const BlockQ4_G32* g_row = W_gate + static_cast<size_t>(row) * nb_per_row;
+    const BlockQ4_G32* u_row = W_up + static_cast<size_t>(row) * nb_per_row;
+    float ga[kPromptBatchMax], ua[kPromptBatchMax];
+    for (int t = 0; t < kPromptBatchMax; ++t) { ga[t] = 0.0f; ua[t] = 0.0f; }
+    for (int b = lane; b < nb_per_row; b += 32) {
+        const uint8_t* qg = g_row[b].qs;
+        const uint8_t* qu = u_row[b].qs;
+        uint32_t pg[8], pu[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pg[i] = q4_pack_signed_pair(qg[2 * i], qg[2 * i + 1]);
+            pu[i] = q4_pack_signed_pair(qu[2 * i], qu[2 * i + 1]);
+        }
+        float dg = fp16_bits_to_f32(g_row[b].d);
+        float du = fp16_bits_to_f32(u_row[b].d);
+        for (int t = 0; t < T; ++t) {
+            const int8_t* xt = xq + static_cast<size_t>(t) * nb_per_row * 32 + b * 32;
+            const uint32_t* xw = reinterpret_cast<const uint32_t*>(xt);
+            int ig = 0, iu = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ig = __dp4a(static_cast<int>(pg[i]), static_cast<int>(xw[i]), ig);
+                iu = __dp4a(static_cast<int>(pu[i]), static_cast<int>(xw[i]), iu);
+            }
+            float xd = dx[static_cast<size_t>(t) * nb_per_row + b];
+            ga[t] += static_cast<float>(ig) * xd * dg;
+            ua[t] += static_cast<float>(iu) * xd * du;
+        }
+    }
+    for (int t = 0; t < T; ++t) {
+        float g = warp_reduce_sum(ga[t]);
+        float u = warp_reduce_sum(ua[t]);
+        if (lane == 0) out_inter[static_cast<size_t>(t) * inter + row] = silu_f(g) * u;
+    }
+}
+
+void q4_g32_gate_up_silu2_xq_batch(const BlockQ4_G32* W_gate, const BlockQ4_G32* W_up,
+                                   const int8_t* xq, const float* dx, float* out_inter,
+                                   int inter, int cols, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    int blocks = (inter + 3) / 4;
+    k_q4_dp4a_gate_up2_batch<<<blocks, 128, 0, s>>>(W_gate, W_up, xq, dx, out_inter, inter, cols / 32, T);
+}
+
+__global__ void k_f32_gemv_batch(const float* __restrict__ W, const float* __restrict__ x,
+                                 float* __restrict__ y, int rows, int cols, int T) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    if (row >= rows) return;
+    const float* wr = W + static_cast<size_t>(row) * cols;
+    float acc[kPromptBatchMax];
+    for (int t = 0; t < kPromptBatchMax; ++t) acc[t] = 0.0f;
+    for (int c = lane; c < cols; c += 32) {
+        float w = wr[c];
+        for (int t = 0; t < T; ++t) acc[t] += w * x[static_cast<size_t>(t) * cols + c];
+    }
+    for (int t = 0; t < T; ++t) {
+        float a = warp_reduce_sum(acc[t]);
+        if (lane == 0) y[static_cast<size_t>(t) * rows + row] = a;
+    }
+}
+
+void f32_gemv_batch(const float* W, const float* x, float* y, int rows, int cols, int T, cudaStream_t s) {
+    if (T <= 0) return;
+    int blocks = (rows + 3) / 4;
+    k_f32_gemv_batch<<<blocks, 128, 0, s>>>(W, x, y, rows, cols, T);
+}
+
+// Grouped routed experts for T tokens: each unique expert weight block is read once
+// and used for all assigned tokens (CSR groups over assignments).
+__global__ void k_q4_experts_gate_up_batch(
+    const uint8_t* const* __restrict__ exp_ptrs, const int* __restrict__ csr_off,
+    const int* __restrict__ assign_tok, int n_exp,
+    const int8_t* __restrict__ xq_batch, const float* __restrict__ dx_batch,
+    float* __restrict__ inter_all, int inter, int nb_tok) {
+    int per_exp = (inter + 3) / 4;
+    int u = blockIdx.x / per_exp;
+    if (u >= n_exp) return;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x % per_exp) * 4 + (threadIdx.x >> 5);
+    if (row >= inter) return;
+    const BlockQ4_G32* W_gu = reinterpret_cast<const BlockQ4_G32*>(exp_ptrs[u]);
+    const BlockQ4_G32* g_row = W_gu + static_cast<size_t>(row) * nb_tok;
+    const BlockQ4_G32* u_row = W_gu + static_cast<size_t>(row + inter) * nb_tok;
+    int j0 = csr_off[u];
+    int nj = csr_off[u + 1] - j0;
+    if (nj > kPromptBatchMax) nj = kPromptBatchMax;
+    float ga[kPromptBatchMax], ua[kPromptBatchMax];
+    for (int jj = 0; jj < kPromptBatchMax; ++jj) { ga[jj] = 0.0f; ua[jj] = 0.0f; }
+    for (int b = lane; b < nb_tok; b += 32) {
+        const uint8_t* qg = g_row[b].qs;
+        const uint8_t* qu = u_row[b].qs;
+        uint32_t pg[8], pu[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            pg[i] = q4_pack_signed_pair(qg[2 * i], qg[2 * i + 1]);
+            pu[i] = q4_pack_signed_pair(qu[2 * i], qu[2 * i + 1]);
+        }
+        float dg = fp16_bits_to_f32(g_row[b].d);
+        float du = fp16_bits_to_f32(u_row[b].d);
+        for (int jj = 0; jj < nj; ++jj) {
+            int t = assign_tok[j0 + jj];
+            const int8_t* xt = xq_batch + static_cast<size_t>(t) * nb_tok * 32 + b * 32;
+            const uint32_t* xw = reinterpret_cast<const uint32_t*>(xt);
+            int ig = 0, iu = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                ig = __dp4a(static_cast<int>(pg[i]), static_cast<int>(xw[i]), ig);
+                iu = __dp4a(static_cast<int>(pu[i]), static_cast<int>(xw[i]), iu);
+            }
+            float xd = dx_batch[static_cast<size_t>(t) * nb_tok + b];
+            ga[jj] += static_cast<float>(ig) * xd * dg;
+            ua[jj] += static_cast<float>(iu) * xd * du;
+        }
+    }
+    for (int jj = 0; jj < nj; ++jj) {
+        float g = warp_reduce_sum(ga[jj]);
+        float u = warp_reduce_sum(ua[jj]);
+        if (lane == 0) inter_all[static_cast<size_t>(j0 + jj) * inter + row] = silu_f(g) * u;
+    }
+}
+
+void q4_g32_experts_gate_up_xq_batch(const uint8_t* const* exp_ptrs, const int* csr_off,
+        const int* assign_tok, int n_exp, const int8_t* xq_batch, const float* dx_batch,
+        float* inter_all, int inter, int cols, cudaStream_t s) {
+    if (n_exp <= 0) return;
+    int per_exp = (inter + 3) / 4;
+    k_q4_experts_gate_up_batch<<<n_exp * per_exp, 128, 0, s>>>(
+        exp_ptrs, csr_off, assign_tok, n_exp, xq_batch, dx_batch, inter_all, inter, cols / 32);
+}
+
+__global__ void k_q4_experts_down_batch(
+    const uint8_t* const* __restrict__ exp_ptrs, const int* __restrict__ csr_off,
+    const int* __restrict__ assign_tok, const float* __restrict__ assign_w,
+    int n_exp, const int8_t* __restrict__ xq_inter, const float* __restrict__ dx_inter,
+    float* __restrict__ moe_out, int hidden, int inter, int nb_mid) {
+    int per_exp = (hidden + 3) / 4;
+    int u = blockIdx.x / per_exp;
+    if (u >= n_exp) return;
+    int lane = threadIdx.x & 31;
+    int row = (blockIdx.x % per_exp) * 4 + (threadIdx.x >> 5);
+    if (row >= hidden) return;
+    const BlockQ4_G32* W_dn = reinterpret_cast<const BlockQ4_G32*>(exp_ptrs[u] + kQ4GateUpBytes);
+    const BlockQ4_G32* d_row = W_dn + static_cast<size_t>(row) * nb_mid;
+    int j0 = csr_off[u];
+    int nj = csr_off[u + 1] - j0;
+    if (nj > kPromptBatchMax) nj = kPromptBatchMax;
+    float acc[kPromptBatchMax];
+    for (int jj = 0; jj < kPromptBatchMax; ++jj) acc[jj] = 0.0f;
+    for (int b = lane; b < nb_mid; b += 32) {
+        const uint8_t* q = d_row[b].qs;
+        uint32_t pw[8];
+        #pragma unroll
+        for (int i = 0; i < 8; ++i) pw[i] = q4_pack_signed_pair(q[2 * i], q[2 * i + 1]);
+        float bd = fp16_bits_to_f32(d_row[b].d);
+        for (int jj = 0; jj < nj; ++jj) {
+            int j = j0 + jj;
+            const int8_t* xt = xq_inter + static_cast<size_t>(j) * nb_mid * 32 + b * 32;
+            const uint32_t* xw = reinterpret_cast<const uint32_t*>(xt);
+            int ia = 0;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) ia = __dp4a(static_cast<int>(pw[i]), static_cast<int>(xw[i]), ia);
+            acc[jj] += static_cast<float>(ia) * dx_inter[static_cast<size_t>(j) * nb_mid + b] * bd;
+        }
+    }
+    for (int jj = 0; jj < nj; ++jj) {
+        float sum = warp_reduce_sum(acc[jj]);
+        if (lane == 0) {
+            int j = j0 + jj;
+            int t = assign_tok[j];
+            atomicAdd(&moe_out[static_cast<size_t>(t) * hidden + row], sum * assign_w[j]);
+        }
+    }
+}
+
+void q4_g32_experts_down_xq_batch(const uint8_t* const* exp_ptrs, const int* csr_off,
+        const int* assign_tok, const float* assign_w, int n_exp, const int8_t* xq_inter,
+        const float* dx_inter, float* moe_out, int hidden, int inter, cudaStream_t s) {
+    if (n_exp <= 0) return;
+    int per_exp = (hidden + 3) / 4;
+    k_q4_experts_down_batch<<<n_exp * per_exp, 128, 0, s>>>(
+        exp_ptrs, csr_off, assign_tok, assign_w, n_exp, xq_inter, dx_inter, moe_out, hidden, inter, inter / 32);
+}
+
+__global__ void k_mask_logits_grammar(float* __restrict__ logits, const uint8_t* __restrict__ allowed, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n && !allowed[i]) logits[i] = -1e30f;
+}
+
+void mask_logits_grammar(float* logits, const uint8_t* allowed, int n, cudaStream_t s) {
+    int blocks = (n + 255) / 256;
+    k_mask_logits_grammar<<<blocks, 256, 0, s>>>(logits, allowed, n);
 }
 
 } // namespace cu

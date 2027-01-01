@@ -52,6 +52,24 @@ static void dense_gemv_multi_xq(const cu::Q8Mat* mats, int n, const int8_t* xq, 
         cu::q8_0_gemv_multi_xq(mats, n, xq, dx, s);
     }
 }
+static void dense_gemv_batch_xq(const BlockQ8_0* W, const int8_t* xq, const float* dx, float* y,
+                                int rows, int cols, int T, cudaStream_t s) {
+    if (g_dense_q4) cu::q4_g32_gemv_xq_batch(reinterpret_cast<const BlockQ4_G32*>(W), xq, dx, y, rows, cols, T, s);
+    else cu::q8_0_gemv_xq_batch(W, xq, dx, y, rows, cols, T, s);
+}
+static void dense_gate_up_batch_xq(const BlockQ8_0* Wg, const BlockQ8_0* Wu, const int8_t* xq, const float* dx,
+                                   float* out, int inter, int cols, int T, cudaStream_t s) {
+    if (g_dense_q4) {
+        cu::q4_g32_gate_up_silu2_xq_batch(reinterpret_cast<const BlockQ4_G32*>(Wg),
+                                          reinterpret_cast<const BlockQ4_G32*>(Wu), xq, dx, out, inter, cols, T, s);
+    } else {
+        for (int t = 0; t < T; ++t) {
+            cu::q8_0_gate_up_silu2_xq(Wg, Wu, xq + static_cast<size_t>(t) * cols,
+                                      dx + static_cast<size_t>(t) * (cols / 32),
+                                      out + static_cast<size_t>(t) * inter, inter, cols, s);
+        }
+    }
+}
 
 namespace {
 
@@ -70,39 +88,61 @@ inline void wait_event_spin(cudaEvent_t evt) {
     }
 }
 
-// Q4_G32 block dot on CPU (AVX2 when available).
-inline float q4_g32_dot_cpu(const BlockQ4_G32* blk, const float* x) {
+// Quantize a float vector to per-32-block int8 (same format as the GPU xq path).
+// xsum[b] is the plain sum of the block's int8 values, for the -8 weight offset.
+inline void cpu_quantize_q8(const float* x, int n, int8_t* xq, float* xs, int* xsum) {
+    const int nb = n / 32;
+    for (int b = 0; b < nb; ++b) {
+        const float* xb = x + b * 32;
+        float amax = 0.0f;
+        for (int i = 0; i < 32; ++i) {
+            float a = std::fabs(xb[i]);
+            if (a > amax) amax = a;
+        }
+        const float scale = amax / 127.0f;
+        const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+        int sum = 0;
+        for (int i = 0; i < 32; ++i) {
+            int v = static_cast<int>(std::lrintf(xb[i] * inv));
+            v = std::max(-127, std::min(127, v));
+            xq[b * 32 + i] = static_cast<int8_t>(v);
+            sum += v;
+        }
+        xs[b] = scale;
+        xsum[b] = sum;
+    }
+}
+
+// Q4_G32 weights x int8 activation block dot on CPU (unsigned*unsigned via maddubs).
+// Weight nibble q in [0,15] means (q-8); the -8 offset is removed with xsum.
+inline float q4_g32_dot_q8_cpu(const BlockQ4_G32* blk, const int8_t* xq, float xscale, int xsum) {
+    int dot = 0;
 #ifdef __AVX2__
     __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk->qs));
     __m128i mask = _mm_set1_epi8(0x0F);
     __m128i lo = _mm_and_si128(b, mask);
     __m128i hi = _mm_and_si128(_mm_srli_epi16(b, 4), mask);
-    __m128i ilo = _mm_unpacklo_epi8(lo, hi); // elements 0..15
-    __m128i ihi = _mm_unpackhi_epi8(lo, hi); // elements 16..31
-    __m256i eight = _mm256_set1_epi32(8);
-    __m256 f0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepi8_epi32(ilo), eight));
-    __m256 f1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepi8_epi32(_mm_srli_si128(ilo, 8)), eight));
-    __m256 f2 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepi8_epi32(ihi), eight));
-    __m256 f3 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_cvtepi8_epi32(_mm_srli_si128(ihi, 8)), eight));
-    __m256 s0 = _mm256_add_ps(_mm256_mul_ps(f0, _mm256_loadu_ps(x)),
-                              _mm256_mul_ps(f1, _mm256_loadu_ps(x + 8)));
-    __m256 s1 = _mm256_add_ps(_mm256_mul_ps(f2, _mm256_loadu_ps(x + 16)),
-                              _mm256_mul_ps(f3, _mm256_loadu_ps(x + 24)));
-    __m256 s = _mm256_add_ps(s0, s1);
-    __m128 t = _mm_add_ps(_mm256_castps256_ps128(s), _mm256_extractf128_ps(s, 1));
-    t = _mm_hadd_ps(t, t);
-    t = _mm_hadd_ps(t, t);
-    return _mm_cvtss_f32(t) * fp16_to_f32(blk->d);
+    __m128i w0 = _mm_unpacklo_epi8(lo, hi); // elements 0..15
+    __m128i w1 = _mm_unpackhi_epi8(lo, hi); // elements 16..31
+    __m128i x0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq));
+    __m128i x1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(xq + 16));
+    __m128i p0 = _mm_maddubs_epi16(w0, x0);
+    __m128i p1 = _mm_maddubs_epi16(w1, x1);
+    __m256i pp = _mm256_set_m128i(p1, p0);
+    __m256i t = _mm256_madd_epi16(pp, _mm256_set1_epi16(1));
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256(t, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    dot = _mm_cvtsi128_si32(s);
 #else
-    float d = fp16_to_f32(blk->d);
-    float s = 0.0f;
     for (int i = 0; i < 16; ++i) {
-        uint8_t b = blk->qs[i];
-        s += static_cast<float>(static_cast<int>(b & 0x0F) - 8) * x[2 * i];
-        s += static_cast<float>(static_cast<int>(b >> 4) - 8) * x[2 * i + 1];
+        uint8_t bb = blk->qs[i];
+        dot += static_cast<int>(bb & 0x0F) * static_cast<int>(xq[2 * i]);
+        dot += static_cast<int>(bb >> 4) * static_cast<int>(xq[2 * i + 1]);
     }
-    return d * s;
 #endif
+    dot -= 8 * xsum;
+    return static_cast<float>(dot) * fp16_to_f32(blk->d) * xscale;
 }
 
 // One full MoE expert on CPU: gate/up -> silu*up -> down, accumulated with weight.
@@ -111,22 +151,33 @@ void cpu_expert_forward(const uint8_t* expert, const float* x, float* out, float
     const BlockQ4_G32* w_dn = reinterpret_cast<const BlockQ4_G32*>(expert + kQ4GateUpBytes);
     constexpr int kNbIn = kHiddenSize / 32;
     constexpr int kNbMid = kMoeIntermediate / 32;
+    int8_t xq[kHiddenSize];
+    float xs[kNbIn];
+    int xsum[kNbIn];
+    cpu_quantize_q8(x, kHiddenSize, xq, xs, xsum);
+
     float inter[kMoeIntermediate];
     for (int r = 0; r < kMoeIntermediate; ++r) {
         const BlockQ4_G32* g = w_gu + static_cast<size_t>(r) * kNbIn;
         const BlockQ4_G32* u = w_gu + static_cast<size_t>(r + kMoeIntermediate) * kNbIn;
         float ga = 0.0f, ua = 0.0f;
         for (int b = 0; b < kNbIn; ++b) {
-            const float* xb = x + b * 32;
-            ga += q4_g32_dot_cpu(&g[b], xb);
-            ua += q4_g32_dot_cpu(&u[b], xb);
+            ga += q4_g32_dot_q8_cpu(&g[b], xq + b * 32, xs[b], xsum[b]);
+            ua += q4_g32_dot_q8_cpu(&u[b], xq + b * 32, xs[b], xsum[b]);
         }
         inter[r] = cpu_silu(ga) * ua;
     }
+
+    int8_t mq[kMoeIntermediate];
+    float ms[kNbMid];
+    int msum[kNbMid];
+    cpu_quantize_q8(inter, kMoeIntermediate, mq, ms, msum);
     for (int r = 0; r < kHiddenSize; ++r) {
         const BlockQ4_G32* dn = w_dn + static_cast<size_t>(r) * kNbMid;
         float acc = 0.0f;
-        for (int b = 0; b < kNbMid; ++b) acc += q4_g32_dot_cpu(&dn[b], inter + b * 32);
+        for (int b = 0; b < kNbMid; ++b) {
+            acc += q4_g32_dot_q8_cpu(&dn[b], mq + b * 32, ms[b], msum[b]);
+        }
         out[r] += acc * weight;
     }
 }
@@ -145,7 +196,10 @@ void AgnesEngine::shutdown() {
     for (int i = 0; i < kStagingSlots; ++i) {
         if (staging_ready_[i]) { cudaEventDestroy(staging_ready_[i]); staging_ready_[i] = nullptr; }
         if (staging_free_[i]) { cudaEventDestroy(staging_free_[i]); staging_free_[i] = nullptr; }
+        if (staging_upload_done_[i]) { cudaEventDestroy(staging_upload_done_[i]); staging_upload_done_[i] = nullptr; }
     }
+    ssd_pending_.clear();
+    ssd_reader_.close();
     for (auto* gv : {&g_attn_front_, &g_mlp_front_, &g_shared_, &g_delta_, &g_sparse_}) {
         for (auto& g : *gv) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } }
         gv->clear();
@@ -207,6 +261,31 @@ void AgnesEngine::shutdown() {
     freep(d_mtp_h_); freep(d_mtp_e_); freep(d_mtp_x_); freep(d_mtp_mix_);
     freep(d_cpu_out_);
     freep(d_xq_); freep(d_xdq_); freep(d_pos_args_);
+    // Free batched prompt buffers
+    for (float** p : {&b_h_, &b_h_norm_, &b_hc_down_, &b_hc_up_, &b_hc_inj_, &b_x_, &b_x_mlp_, &b_hc_down_mlp_, &b_hc_inj_mlp_,
+                      &b_qkv_, &b_z_, &b_a_, &b_b_, &b_conv_, &b_attn_out_, &b_block_out_, &b_attn_q_, &b_attn_k_, &b_attn_v_,
+                      &b_attn_norm_, &b_gate_, &b_router_logits_, &b_moe_out_, &b_sh_gate_, &b_sh_sg_, &b_ple_in_, &b_ple_k_, &b_ple_v_,
+                      &b_ple_kn_, &b_ple_qn_, &b_ple_gv_, &b_ple_gvn_, &b_ple_out_, &b_topk_w_, &b_dx_, &b_dx2_, &b_int_dx_,
+                      &b_exp_inter_, &b_assign_w_, &b_cpu_out_}) {
+        if (*p) { cudaFree(*p); *p = nullptr; }
+    }
+    for (int** p : {&b_topk_idx_, &b_csr_off_, &b_assign_tok_}) {
+        if (*p) { cudaFree(*p); *p = nullptr; }
+    }
+    if (b_xq_) { cudaFree(b_xq_); b_xq_ = nullptr; }
+    if (b_int_xq_) { cudaFree(b_int_xq_); b_int_xq_ = nullptr; }
+    if (b_exp_ptrs_) { cudaFree(b_exp_ptrs_); b_exp_ptrs_ = nullptr; }
+    if (b_h_topk_idx_) { cudaFreeHost(b_h_topk_idx_); b_h_topk_idx_ = nullptr; }
+    if (b_h_topk_w_) { cudaFreeHost(b_h_topk_w_); b_h_topk_w_ = nullptr; }
+    if (b_h_x_) { cudaFreeHost(b_h_x_); b_h_x_ = nullptr; }
+    if (b_h_moe_) { cudaFreeHost(b_h_moe_); b_h_moe_ = nullptr; }
+    if (b_h_cpu_out_) { cudaFreeHost(b_h_cpu_out_); b_h_cpu_out_ = nullptr; }
+    if (d_grammar_mask_) { cudaFree(d_grammar_mask_); d_grammar_mask_ = nullptr; }
+    if (b_h_exp_ptrs_) { cudaFreeHost(b_h_exp_ptrs_); b_h_exp_ptrs_ = nullptr; }
+    if (b_h_csr_off_) { cudaFreeHost(b_h_csr_off_); b_h_csr_off_ = nullptr; }
+    if (b_h_assign_tok_) { cudaFreeHost(b_h_assign_tok_); b_h_assign_tok_ = nullptr; }
+    if (b_h_assign_w_) { cudaFreeHost(b_h_assign_w_); b_h_assign_w_ = nullptr; }
+    batch_init_ = false;
     if (h_pos_args_) { cudaFreeHost(h_pos_args_); h_pos_args_ = nullptr; }
     if (h_ple_buf_) { cudaFreeHost(h_ple_buf_); h_ple_buf_ = nullptr; }
     if (h_embed_tmp_) { cudaFreeHost(h_embed_tmp_); h_embed_tmp_ = nullptr; }
@@ -684,6 +763,18 @@ bool AgnesEngine::init_expert_tiers(std::string* err) {
         if (err) *err = "invalid experts.bin header";
         return false;
     }
+    {
+        std::string rerr;
+        if (ssd_reader_.open(exp_path, exp_hdr_.data_offset,
+                             static_cast<uint64_t>(exp_hdr_.num_slots) * exp_hdr_.experts_per_slot,
+                             exp_hdr_.expert_stride, 8, 32, &rerr)) {
+            std::printf("  Expert disk reader: %d threads, %d buffers, %s I/O.\n",
+                        ssd_reader_.num_threads(), ssd_reader_.num_buffers(),
+                        ssd_reader_.direct_io() ? "direct" : "buffered");
+        } else {
+            std::printf("  Expert disk reader unavailable (%s); using single reads.\n", rerr.c_str());
+        }
+    }
 
     // 1. Allocate Tier-2 Host RAM cache safely within MemAvailable (never thrash!)
     HostMemInfo hm = query_host_mem();
@@ -693,6 +784,9 @@ bool AgnesEngine::init_expert_tiers(std::string* err) {
     uint64_t ram_budget = (hm.available_bytes > safety_host) ? (hm.available_bytes - safety_host) : 0;
     if (cfg_.force_cpu_ram_experts) ram_budget = full_bytes;
     int cached_slots = static_cast<int>(std::min<uint64_t>(exp_hdr_.num_slots, ram_budget / one_slot_bytes));
+    if (cfg_.expert_ram_slots >= 0) {
+        cached_slots = std::min(cached_slots, std::min<int>(cfg_.expert_ram_slots, static_cast<int>(exp_hdr_.num_slots)));
+    }
 
     if (cached_slots > 0) {
         size_t alloc_bytes = static_cast<size_t>(cached_slots) * one_slot_bytes;
@@ -744,8 +838,10 @@ bool AgnesEngine::init_expert_tiers(std::string* err) {
     cu::check_cuda(cudaMalloc(&d_staging_pool_, static_cast<size_t>(kStagingSlots) * exp_hdr_.expert_stride), "alloc staging pool");
     for (int i = 0; i < kStagingSlots; ++i) {
         staging_tag_[i] = {-1, -1};
+        staging_host_req_[i] = -1;
         cu::check_cuda(cudaEventCreateWithFlags(&staging_ready_[i], cudaEventDisableTiming), "create staging event");
         cu::check_cuda(cudaEventCreateWithFlags(&staging_free_[i], cudaEventDisableTiming), "create staging free event");
+        cu::check_cuda(cudaEventCreateWithFlags(&staging_upload_done_[i], cudaEventDisableTiming), "create staging upload event");
     }
 
     // 3. Allocate Tier-1 GPU VRAM Hot Expert Cache dynamically based on FREE VRAM!
@@ -988,11 +1084,84 @@ void AgnesEngine::load_expert_bytes_to_host(int phys_slot, int exp_id, uint8_t* 
         from_ram = true;
         total_ram_expert_reads_.fetch_add(1, std::memory_order_relaxed);
     } else {
-        uint64_t off = exp_hdr_.data_offset + (static_cast<uint64_t>(phys_slot) * kNumExperts + exp_id) * exp_hdr_.expert_stride;
-        SafetensorsIndex::pread_fd(experts_fd_, off, dst, exp_hdr_.expert_stride);
+        bool ok = false;
+        const uint64_t idx = static_cast<uint64_t>(phys_slot) * kNumExperts + exp_id;
+        int req = ssd_reader_.request(idx);
+        if (req >= 0) {
+            if (ssd_reader_.wait(req)) {
+                std::memcpy(dst, ssd_reader_.data(req), exp_hdr_.expert_stride);
+                ok = true;
+            }
+            ssd_reader_.release(req);
+        }
+        if (!ok) {
+            uint64_t off = exp_hdr_.data_offset + idx * exp_hdr_.expert_stride;
+            SafetensorsIndex::pread_fd(experts_fd_, off, dst, exp_hdr_.expert_stride);
+        }
         from_ram = false;
         total_ssd_expert_reads_.fetch_add(1, std::memory_order_relaxed);
     }
+}
+
+bool AgnesEngine::submit_ssd_read(int phys_slot, int exp_id, bool demand) {
+    if (phys_slot < 0 || phys_slot >= kTotalExpertSlots || exp_id < 0 || exp_id >= kNumExperts) return false;
+    if (phys_slot < h_experts_cached_slots_) return false; // host RAM backed
+    if (vram_lookup_[phys_slot * kNumExperts + exp_id] >= 0) return false;
+    for (int i = 0; i < kStagingSlots; ++i) {
+        if (staging_tag_[i].first == phys_slot && staging_tag_[i].second == exp_id) return false;
+    }
+    for (auto& p : ssd_pending_) {
+        if (p.phys == phys_slot && p.exp == exp_id) {
+            if (demand) p.demand = true;
+            return false;
+        }
+    }
+    int req = ssd_reader_.request(static_cast<uint64_t>(phys_slot) * kNumExperts + exp_id);
+    if (req < 0) return false;
+    ssd_pending_.push_back({phys_slot, exp_id, req, demand});
+    return true;
+}
+
+void AgnesEngine::flush_ssd_reads(bool wait_demand_only) {
+    if (ssd_pending_.empty()) return;
+    std::vector<SsdPending> keep;
+    keep.reserve(ssd_pending_.size());
+    for (const auto& p : ssd_pending_) {
+        int st = ssd_reader_.status(p.req);
+        if (st < 3) {
+            if (p.demand && wait_demand_only) {
+                st = ssd_reader_.wait(p.req) ? 3 : 4;
+            } else {
+                keep.push_back(p);
+                continue;
+            }
+        }
+        if (st == 4) {
+            // Read error: drop it. fetch_expert_gpu uses the synchronous fallback.
+            ssd_reader_.release(p.req);
+            continue;
+        }
+        int slot = staging_cursor_;
+        staging_cursor_ = (staging_cursor_ + 1) % kStagingSlots;
+        if (staging_host_req_[slot] >= 0) {
+            // The old host buffer is safe to reuse once its upload finished.
+            cudaEventSynchronize(staging_upload_done_[slot]);
+            ssd_reader_.release(staging_host_req_[slot]);
+            staging_host_req_[slot] = -1;
+        }
+        staging_tag_[slot] = {-1, -1};
+        cudaEventRecord(staging_free_[slot], compute_stream_);
+        cudaStreamWaitEvent(copy_stream_, staging_free_[slot], 0);
+        cudaMemcpyAsync(d_staging_pool_ + static_cast<size_t>(slot) * exp_hdr_.expert_stride,
+                        ssd_reader_.data(p.req), exp_hdr_.expert_stride,
+                        cudaMemcpyHostToDevice, copy_stream_);
+        cudaEventRecord(staging_ready_[slot], copy_stream_);
+        cudaEventRecord(staging_upload_done_[slot], copy_stream_);
+        staging_tag_[slot] = {p.phys, p.exp};
+        staging_host_req_[slot] = p.req;
+        total_ssd_expert_reads_.fetch_add(1, std::memory_order_relaxed);
+    }
+    ssd_pending_.swap(keep);
 }
 
 void AgnesEngine::issue_async_prefetch(int phys_slot, int exp_id) {
@@ -1001,6 +1170,11 @@ void AgnesEngine::issue_async_prefetch(int phys_slot, int exp_id) {
     // Check if already staged
     for (int i = 0; i < kStagingSlots; ++i) {
         if (staging_tag_[i].first == phys_slot && staging_tag_[i].second == exp_id) return;
+    }
+    if (phys_slot >= h_experts_cached_slots_) {
+        // SSD-backed prediction: start a parallel read now, upload on a later layer.
+        submit_ssd_read(phys_slot, exp_id, false);
+        return;
     }
     int slot = staging_cursor_;
     staging_cursor_ = (staging_cursor_ + 1) % kStagingSlots;
@@ -1370,6 +1544,14 @@ void AgnesEngine::forward_token(
             if (use_cpu) { is_cpu[k] = 1; n_cpu++; }
         }
 
+        // Queue all SSD-backed experts of this layer as parallel reads first.
+        for (int k = 0; k < kNumExpertsPerTok; ++k) {
+            if (is_cpu[k]) continue;
+            submit_ssd_read(phys, h_idx[k], true);
+        }
+        // Wait for this layer's reads and upload each block as it lands.
+        flush_ssd_reads(true);
+
         // Execute GPU experts: queue all copies first, then kernels so transfers overlap
         uint8_t was_res[kNumExpertsPerTok] = {};
         uint8_t was_pref[kNumExpertsPerTok] = {};
@@ -1380,6 +1562,13 @@ void AgnesEngine::forward_token(
             e_ptrs[k] = fetch_expert_gpu(phys, h_idx[k], res, pref);
             was_res[k] = res ? 1 : 0;
             was_pref[k] = pref ? 1 : 0;
+        }
+        // Prefetch next-layer predictions after demand copies are queued but before
+        // launching the current layer's expert kernels, so copy/read work overlaps compute.
+        if (l + 1 < kNumLogicalLayers && cfg_.prefetch_per_layer > 0) {
+            int next_phys = logical_to_physical(l + 1);
+            auto preds = residency_.predict_prefetch(phys, h_idx, kNumExpertsPerTok, next_phys, cfg_.prefetch_per_layer);
+            for (int pe : preds) issue_async_prefetch(next_phys, pe);
         }
         // Execute all GPU experts of this layer in two batched launches instead of 16.
         cu::ExpertTask etasks[kNumExpertsPerTok];
@@ -1397,14 +1586,6 @@ void AgnesEngine::forward_token(
             cu::q4_g32_experts_gate_up_xq(etasks, n_gpu, d_xq_, d_xdq_, d_expert_inter8_, kMoeIntermediate, kHiddenSize, s);
             cu::quantize_x_q8(d_expert_inter8_, n_gpu * kMoeIntermediate, d_xq_, d_xdq_, s);
             cu::q4_g32_experts_down_xq(etasks, n_gpu, d_xq_, d_xdq_, d_moe_out_, kHiddenSize, kMoeIntermediate, s);
-        }
-
-        // Prefetch for the NEXT layer only AFTER the current layer's demand copies are queued,
-        // so speculative prefetches never sit ahead of the copies we actually wait for.
-        if (l + 1 < kNumLogicalLayers && cfg_.prefetch_per_layer > 0) {
-            int next_phys = logical_to_physical(l + 1);
-            auto preds = residency_.predict_prefetch(phys, h_idx, kNumExpertsPerTok, next_phys, cfg_.prefetch_per_layer);
-            for (int pe : preds) issue_async_prefetch(next_phys, pe);
         }
 
         // Execute CPU-fallback experts on host threads while the GPU runs the queued experts.
@@ -1427,6 +1608,8 @@ void AgnesEngine::forward_token(
             }
             const uint8_t* e_host[kNumExpertsPerTok] = {};
             float e_w[kNumExpertsPerTok] = {};
+            int cpu_req[kNumExpertsPerTok];
+            for (int c = 0; c < kNumExpertsPerTok; ++c) cpu_req[c] = -1;
             for (int c = 0; c < n_cpu; ++c) {
                 int k = cpu_k[c];
                 e_w[c] = h_w[k];
@@ -1436,12 +1619,29 @@ void AgnesEngine::forward_token(
                     if (cpu_expert_tmp_[c].size() < exp_hdr_.expert_stride) {
                         cpu_expert_tmp_[c].resize(exp_hdr_.expert_stride);
                     }
-                    bool from_ram = false;
-                    load_expert_bytes_to_host(phys, h_idx[k], cpu_expert_tmp_[c].data(), from_ram);
-                    e_host[c] = cpu_expert_tmp_[c].data();
+                    // Start all SSD reads together so the reader pool runs them in parallel.
+                    cpu_req[c] = ssd_reader_.request(static_cast<uint64_t>(phys) * kNumExperts + h_idx[k]);
                 }
                 std::fill(cpu_parts_.begin() + static_cast<size_t>(c) * kHiddenSize,
                           cpu_parts_.begin() + static_cast<size_t>(c + 1) * kHiddenSize, 0.0f);
+            }
+            for (int c = 0; c < n_cpu; ++c) {
+                if (phys < h_experts_cached_slots_) continue;
+                int k = cpu_k[c];
+                bool loaded = false;
+                if (cpu_req[c] >= 0) {
+                    if (ssd_reader_.wait(cpu_req[c])) {
+                        std::memcpy(cpu_expert_tmp_[c].data(), ssd_reader_.data(cpu_req[c]), exp_hdr_.expert_stride);
+                        loaded = true;
+                        total_ssd_expert_reads_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ssd_reader_.release(cpu_req[c]);
+                }
+                if (!loaded) {
+                    bool from_ram = false;
+                    load_expert_bytes_to_host(phys, h_idx[k], cpu_expert_tmp_[c].data(), from_ram);
+                }
+                e_host[c] = cpu_expert_tmp_[c].data();
             }
             // Wait until the previous upload of h_cpu_out_ has been read by the GPU.
             cudaEventSynchronize(cpu_upload_evt_);
@@ -1726,6 +1926,30 @@ int AgnesEngine::sample_token(const GenerateParams& params, uint64_t& rng_state)
     float rand_u = static_cast<float>(static_cast<double>(rng_state * 2685821657736338717ULL) /
                                       static_cast<double>(UINT64_MAX));
     apply_sampling_penalties(params);
+    if (params.json_mode) {
+        const JsonGrammar base = json_grammar_;
+        if (grammar_mask_.size() != static_cast<size_t>(kVocabSize)) grammar_mask_.assign(kVocabSize, 0);
+        int allowed = 0;
+        for (int i = 0; i < kVocabSize; ++i) {
+            uint8_t ok = 0;
+            if (tokenizer_.is_special(i)) {
+                if ((i == kTokImEnd || i == kTokEndOfText) && base.can_end()) ok = 1;
+            } else {
+                const std::string& s = tokenizer_.token_bytes(i);
+                if (!s.empty()) {
+                    JsonGrammar tmp = base;
+                    if (tmp.feed(s.data(), s.size())) ok = 1;
+                }
+            }
+            grammar_mask_[static_cast<size_t>(i)] = ok;
+            allowed += ok;
+        }
+        if (!d_grammar_mask_) cu::check_cuda(cudaMalloc(&d_grammar_mask_, kVocabSize), "alloc grammar mask");
+        if (allowed > 0) {
+            cudaMemcpyAsync(d_grammar_mask_, grammar_mask_.data(), kVocabSize, cudaMemcpyHostToDevice, compute_stream_);
+            cu::mask_logits_grammar(d_logits_, d_grammar_mask_, kVocabSize, compute_stream_);
+        }
+    }
     float temperature = std::max(0.0f, params.temperature);
     float top_p = std::min(1.0f, std::max(0.0f, params.top_p));
     if (top_p <= 0.0f) top_p = 1.0f;
@@ -1737,7 +1961,440 @@ int AgnesEngine::sample_token(const GenerateParams& params, uint64_t& rng_state)
     cudaMemcpyAsync(h_sample_, d_argmax_, sizeof(int), cudaMemcpyDeviceToHost, compute_stream_);
     cudaEventRecord(sample_evt_, compute_stream_);
     wait_event_spin(sample_evt_);
-    return *h_sample_;
+    int sampled = *h_sample_;
+    if (params.json_mode && !tokenizer_.is_special(sampled)) {
+        JsonGrammar tmp = json_grammar_;
+        const std::string& s = tokenizer_.token_bytes(sampled);
+        if (tmp.feed(s.data(), s.size())) json_grammar_ = tmp;
+    }
+    return sampled;
+}
+
+bool AgnesEngine::ensure_batch_buffers() {
+    if (batch_init_) return true;
+    static_assert(kPrefillBatchCap == cu::kPromptBatchMax, "batch cap mismatch");
+    const size_t C = kPrefillBatchCap;
+    auto af = [](float*& p, size_t n) { cu::check_cuda(cudaMalloc(&p, n * sizeof(float)), "alloc batch buffer"); };
+    af(b_h_, C * kHcHiddenSize); af(b_h_norm_, C * kHcHiddenSize);
+    af(b_hc_down_, C * kHcLowRank); af(b_hc_up_, C * kHcHiddenSize);
+    af(b_hc_inj_, C * kHcCount); af(b_x_, C * kHiddenSize); af(b_x_mlp_, C * kHiddenSize);
+    af(b_hc_down_mlp_, C * kHcLowRank); af(b_hc_inj_mlp_, C * kHcCount);
+    af(b_qkv_, C * kLinearConvDim); af(b_z_, C * kLinearValDim);
+    af(b_a_, C * kLinearNumVHeads); af(b_b_, C * kLinearNumVHeads);
+    af(b_conv_, kLinearConvDim);
+    af(b_attn_out_, C * kAttnQDim); af(b_block_out_, C * kHiddenSize);
+    af(b_attn_q_, C * (kAttnQDim * 2)); af(b_attn_k_, C * kAttnKVDim); af(b_attn_v_, C * kAttnKVDim);
+    af(b_attn_norm_, kAttnQDim); af(b_gate_, kAttnQDim);
+    af(b_router_logits_, C * kNumExperts); af(b_moe_out_, C * kHiddenSize);
+    af(b_sh_gate_, C * kSharedIntermediate); af(b_sh_sg_, C);
+    af(b_ple_in_, C * kPleEmbedDim); af(b_ple_k_, C * kHcHiddenSize); af(b_ple_v_, C * kHiddenSize);
+    af(b_ple_kn_, C * kHcHiddenSize); af(b_ple_qn_, C * kHcHiddenSize); af(b_ple_gv_, C * kHcHiddenSize);
+    af(b_ple_gvn_, C * kHcHiddenSize); af(b_ple_out_, C * kHcHiddenSize);
+    af(b_dx_, C * 256); af(b_dx2_, C * 256);
+    af(b_int_dx_, C * kNumExpertsPerTok * (kMoeIntermediate / 32));
+    af(b_exp_inter_, C * kNumExpertsPerTok * kMoeIntermediate);
+    af(b_cpu_out_, C * kHiddenSize);
+    cu::check_cuda(cudaMalloc(&b_xq_, C * kHcHiddenSize), "alloc batch xq");
+    cu::check_cuda(cudaMalloc(&b_int_xq_, C * kNumExpertsPerTok * kMoeIntermediate), "alloc batch int xq");
+    cu::check_cuda(cudaMalloc(&b_topk_idx_, C * kNumExpertsPerTok * sizeof(int)), "alloc batch topk idx");
+    af(b_topk_w_, C * kNumExpertsPerTok);
+    cu::check_cuda(cudaMalloc(&b_exp_ptrs_, C * kNumExpertsPerTok * sizeof(uint8_t*)), "alloc batch exp ptrs");
+    cu::check_cuda(cudaMalloc(&b_csr_off_, (C * kNumExpertsPerTok + 1) * sizeof(int)), "alloc batch csr");
+    cu::check_cuda(cudaMalloc(&b_assign_tok_, C * kNumExpertsPerTok * sizeof(int)), "alloc batch asg tok");
+    af(b_assign_w_, C * kNumExpertsPerTok);
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_topk_idx_), C * kNumExpertsPerTok * sizeof(int), cudaHostAllocDefault), "alloc batch h topk idx");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_topk_w_), C * kNumExpertsPerTok * sizeof(float), cudaHostAllocDefault), "alloc batch h topk w");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_x_), C * kHiddenSize * sizeof(float), cudaHostAllocDefault), "alloc batch h x");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_moe_), C * kHiddenSize * sizeof(float), cudaHostAllocDefault), "alloc batch h moe");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_cpu_out_), C * kHiddenSize * sizeof(float), cudaHostAllocDefault), "alloc batch h cpu out");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_exp_ptrs_), C * kNumExpertsPerTok * sizeof(uint8_t*), cudaHostAllocDefault), "alloc batch h exp ptrs");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_csr_off_), (C * kNumExpertsPerTok + 1) * sizeof(int), cudaHostAllocDefault), "alloc batch h csr");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_assign_tok_), C * kNumExpertsPerTok * sizeof(int), cudaHostAllocDefault), "alloc batch h asg tok");
+    cu::check_cuda(cudaHostAlloc(reinterpret_cast<void**>(&b_h_assign_w_), C * kNumExpertsPerTok * sizeof(float), cudaHostAllocDefault), "alloc batch h asg w");
+    batch_init_ = true;
+    return true;
+}
+
+// Process T prompt tokens (text only, T <= 8) through all layers with batched dense
+// projections, shared expert and grouped routed experts. Stateful attention parts
+// (DeltaNet recurrence/conv, QSA indexer/KV) still update per token in order.
+void AgnesEngine::prefill_batch(const std::vector<int>& prompt_ids, int start, int T, bool compute_logits) {
+    if (T < 2 || T > kPrefillBatchCap) return;
+    ensure_batch_buffers();
+    cudaStream_t s = compute_stream_;
+    const int cap = kPrefillBatchCap;
+    (void)cap;
+    static const bool skip_ngram = (std::getenv("AGNES_SKIP_NGRAM") != nullptr);
+
+    // PLE n-gram lookups for all tokens before the layer loop.
+    std::vector<float> ple_host;
+    if (ngram_.is_open() && !skip_ngram) {
+        ple_host.assign(static_cast<size_t>(T) * kPleEmbedDim, 0.0f);
+        for (int t = 0; t < T; ++t) {
+            int gi = start + t;
+            int p2 = (gi >= 2) ? prompt_ids[gi - 2] : kTokEndOfText;
+            int p1 = (gi >= 1) ? prompt_ids[gi - 1] : kTokEndOfText;
+            int c = prompt_ids[gi];
+            ngram_.lookup_token(p2, p1, c, ple_host.data() + static_cast<size_t>(t) * kPleEmbedDim);
+        }
+    } else {
+        ple_host.assign(static_cast<size_t>(T) * kPleEmbedDim, 0.0f);
+    }
+
+    // Token embeddings -> 4-stream residual per token. Dequantize all rows into one
+    // host staging buffer first (the single-token helper reuses h_embed_tmp_).
+    {
+        std::vector<float> emb_host(static_cast<size_t>(T) * kHiddenSize);
+        const size_t nb_row = kHiddenSize / 32;
+        for (int t = 0; t < T; ++t) {
+            int tok = prompt_ids[start + t];
+            if (tok < 0 || tok >= kVocabSize) tok = kTokEndOfText;
+            dequantize_q8_0(cpu_embed_tokens_.data() + static_cast<size_t>(tok) * nb_row, kHiddenSize,
+                            emb_host.data() + static_cast<size_t>(t) * kHiddenSize);
+        }
+        cu::check_cuda(cudaMemcpy(b_ple_out_, emb_host.data(), emb_host.size() * sizeof(float), cudaMemcpyHostToDevice), "copy batch embeds");
+        for (int t = 0; t < T; ++t) {
+            cu::repeat_streams_f32(b_ple_out_ + static_cast<size_t>(t) * kHiddenSize,
+                                   b_h_ + static_cast<size_t>(t) * kHcHiddenSize, kHcCount, kHiddenSize, s);
+        }
+    }
+
+    std::vector<int> prev_idx(static_cast<size_t>(T) * kNumExpertsPerTok, 0);
+    std::vector<int> prev_phys(T, -1);
+
+    for (int l = 0; l < kNumLogicalLayers; ++l) {
+        int phys = logical_to_physical(l);
+        auto& st = states_[l];
+        const LayerWeights& lw = lw_[phys];
+
+        // ---- PLE injection at logical layer 1 ----
+        if (l == kPleLayerIdx) {
+            cudaMemcpyAsync(b_ple_in_, ple_host.data(), static_cast<size_t>(T) * kPleEmbedDim * sizeof(float), cudaMemcpyHostToDevice, s);
+            cu::quantize_x_q8_batch(b_ple_in_, kPleEmbedDim, T, b_xq_, b_dx_, s);
+            dense_gemv_batch_xq(lw.ple_key, b_xq_, b_dx_, b_ple_k_, kHcHiddenSize, kPleEmbedDim, T, s);
+            dense_gemv_batch_xq(lw.ple_value, b_xq_, b_dx_, b_ple_v_, kHiddenSize, kPleEmbedDim, T, s);
+            for (int t = 0; t < T; ++t) {
+                size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+                cu::rmsnorm_1plus_grouped(b_ple_k_ + th, lw.ple_norm_key, b_ple_kn_ + th, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+                cu::rmsnorm_1plus_grouped(b_h_ + th, lw.ple_norm_query, b_ple_qn_ + th, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+                cu::ple_gate_f32(b_ple_kn_ + th, b_ple_qn_ + th, b_ple_v_ + static_cast<size_t>(t) * kHiddenSize,
+                                 b_ple_gv_ + th, kHcCount, kHiddenSize, s);
+                cu::rmsnorm_1plus_grouped(b_ple_gv_ + th, lw.ple_norm_conv, b_ple_gvn_ + th, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+                // The conv kernel accumulates (+=) into out_add, so reuse the gate
+                // output buffer the same way the single-token path does.
+                cu::ple_dilated_conv_step(d_ple_conv_state_, b_ple_gvn_ + th, lw.ple_conv_w, b_ple_gv_ + th,
+                                          kHcHiddenSize, kPleConvStateLen, kPleConvKernel, kPleConvDilation, s);
+                cu::add_inplace_f32(b_h_ + th, b_ple_gv_ + th, kHcHiddenSize, 1.0f, s);
+            }
+        }
+
+        // ---- Attention hyper-connection front (batched) ----
+        for (int t = 0; t < T; ++t) {
+            size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+            cu::rmsnorm_1plus_grouped(b_h_ + th, lw.attn_hc_norm, b_h_norm_ + th, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+        }
+        cu::quantize_x_q8_batch(b_h_norm_, kHcHiddenSize, T, b_xq_, b_dx_, s);
+        dense_gemv_batch_xq(lw.attn_hc_down, b_xq_, b_dx_, b_hc_down_, kHcLowRank, kHcHiddenSize, T, s);
+        for (int t = 0; t < T; ++t) cu::silu_div_f32(b_hc_down_ + static_cast<size_t>(t) * kHcLowRank, kHcLowRank, static_cast<float>(kHcCount), s);
+        cu::quantize_x_q8_batch(b_hc_down_, kHcLowRank, T, b_xq_, b_dx_, s);
+        dense_gemv_batch_xq(lw.attn_hc_up, b_xq_, b_dx_, b_hc_up_, kHcHiddenSize, kHcLowRank, T, s);
+        for (int t = 0; t < T; ++t) {
+            size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+            cu::hc_mix_input(b_h_norm_ + th, b_hc_up_ + th, b_x_ + static_cast<size_t>(t) * kHiddenSize, kHcCount, kHiddenSize, s);
+        }
+        cu::f32_gemv_batch(lw.attn_hc_inject, b_h_norm_, b_hc_inj_, kHcCount, kHcHiddenSize, T, s);
+
+        // ---- Attention block ----
+        if (!is_sparse_attn_layer(l)) {
+            cu::quantize_x_q8_batch(b_x_, kHiddenSize, T, b_xq_, b_dx_, s);
+            dense_gemv_batch_xq(lw.lin_qkv, b_xq_, b_dx_, b_qkv_, kLinearConvDim, kHiddenSize, T, s);
+            dense_gemv_batch_xq(lw.lin_z, b_xq_, b_dx_, b_z_, kLinearValDim, kHiddenSize, T, s);
+            cu::f32_gemv_batch(lw.lin_a, b_x_, b_a_, kLinearNumVHeads, kHiddenSize, T, s);
+            cu::f32_gemv_batch(lw.lin_b, b_x_, b_b_, kLinearNumVHeads, kHiddenSize, T, s);
+            for (int t = 0; t < T; ++t) {
+                cu::deltanet_conv_silu_step(st.d_conv_state, b_qkv_ + static_cast<size_t>(t) * kLinearConvDim,
+                                            lw.lin_conv_w, b_conv_, kLinearConvDim, kLinearConvKernel, s);
+                cu::deltanet_recurrence_step(b_conv_, b_z_ + static_cast<size_t>(t) * kLinearValDim,
+                    b_a_ + static_cast<size_t>(t) * kLinearNumVHeads, b_b_ + static_cast<size_t>(t) * kLinearNumVHeads,
+                    lw.lin_A_log, lw.lin_dt_bias, lw.lin_norm, st.d_delta_state,
+                    b_attn_out_ + static_cast<size_t>(t) * kLinearValDim,
+                    kLinearNumKHeads, kLinearNumVHeads, kLinearHeadKDim, kRmsNormEps, s);
+            }
+            cu::quantize_x_q8_batch(b_attn_out_, kLinearValDim, T, b_xq_, b_dx_, s);
+            dense_gemv_batch_xq(lw.lin_out, b_xq_, b_dx_, b_block_out_, kHiddenSize, kLinearValDim, T, s);
+            for (int t = 0; t < T; ++t) {
+                size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+                cu::hc_inject_residual(b_h_ + th, b_block_out_ + static_cast<size_t>(t) * kHiddenSize,
+                                       b_hc_inj_ + static_cast<size_t>(t) * kHcCount, b_h_ + th, kHcCount, kHiddenSize, s);
+            }
+        } else {
+            cu::quantize_x_q8_batch(b_x_, kHiddenSize, T, b_xq_, b_dx_, s);
+            dense_gemv_batch_xq(lw.q_proj, b_xq_, b_dx_, b_attn_q_, kAttnQDim * 2, kHiddenSize, T, s);
+            dense_gemv_batch_xq(lw.k_proj, b_xq_, b_dx_, b_attn_k_, kAttnKVDim, kHiddenSize, T, s);
+            dense_gemv_batch_xq(lw.v_proj, b_xq_, b_dx_, b_attn_v_, kAttnKVDim, kHiddenSize, T, s);
+            for (int t = 0; t < T; ++t) {
+                int pos = start + t;
+                float* k_t = b_attn_k_ + static_cast<size_t>(t) * kAttnKVDim;
+                float* v_t = b_attn_v_ + static_cast<size_t>(t) * kAttnKVDim;
+                cu::q_head_norm_rope_gate(b_attn_q_ + static_cast<size_t>(t) * (kAttnQDim * 2), lw.q_norm,
+                                          b_attn_norm_, b_gate_, kAttnNumQHeads, kAttnHeadDim, kAttnRotaryDim,
+                                          pos, pos, pos, kRopeTheta, kRmsNormEps, s);
+                cu::rmsnorm_1plus_grouped(k_t, lw.k_norm, k_t, kAttnKVDim, kAttnHeadDim, kRmsNormEps, s);
+                cu::apply_partial_mrope(k_t, kAttnNumKVHeads, kAttnHeadDim, kAttnRotaryDim, pos, pos, pos, kRopeTheta, s);
+                cu::kv_store_fp16(k_t, v_t, st.d_k_cache, st.d_v_cache, pos, kAttnNumKVHeads, kAttnHeadDim, cfg_.max_ctx, s);
+                dense_gemv_xq(lw.ind_qk, b_xq_ + static_cast<size_t>(t) * kHiddenSize,
+                              b_dx_ + static_cast<size_t>(t) * (kHiddenSize / 32), d_ind_qk_,
+                              (kIndexerNHeads + kIndexerKVHeads) * kIndexerHeadDim, kHiddenSize, s);
+                cu::rmsnorm_1plus_grouped(d_ind_qk_, lw.ind_q_norm, d_ind_qk_,
+                                          kIndexerNHeads * kIndexerHeadDim, kIndexerHeadDim, kRmsNormEps, s);
+                cu::apply_partial_mrope(d_ind_qk_, kIndexerNHeads, kIndexerHeadDim, kAttnRotaryDim, pos, pos, pos, kRopeTheta, s);
+                cu::qsa_indexer_push_and_score(d_ind_qk_, d_ind_qk_ + kIndexerNHeads * kIndexerHeadDim, lw.ind_k_norm,
+                    st.d_ind_tail_k, st.d_ind_tail_pos, st.d_ind_comp_k, st.d_ind_scores,
+                    pos, pos, pos, pos, kIndexerCompressRatio, kIndexerNHeads, kIndexerHeadDim, kAttnRotaryDim,
+                    kRopeTheta, kRmsNormEps, st.d_ind_topk, kIndexerBudget / kIndexerCompressRatio, st.d_ind_nsel, s);
+                cu::sparse_gqa_decode_attn(b_attn_norm_, b_gate_, st.d_k_cache, st.d_v_cache,
+                    st.d_ind_topk, st.d_ind_nsel, pos + 1, kIndexerCompressRatio,
+                    kAttnNumQHeads, kAttnNumKVHeads, kAttnHeadDim, cfg_.max_ctx,
+                    b_attn_out_ + static_cast<size_t>(t) * kAttnQDim, d_attn_scratch_, kAttnSplits, s);
+            }
+            cu::quantize_x_q8_batch(b_attn_out_, kAttnQDim, T, b_xq_, b_dx_, s);
+            dense_gemv_batch_xq(lw.o_proj, b_xq_, b_dx_, b_block_out_, kHiddenSize, kAttnQDim, T, s);
+            for (int t = 0; t < T; ++t) {
+                size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+                cu::hc_inject_residual(b_h_ + th, b_block_out_ + static_cast<size_t>(t) * kHiddenSize,
+                                       b_hc_inj_ + static_cast<size_t>(t) * kHcCount, b_h_ + th, kHcCount, kHiddenSize, s);
+            }
+        }
+
+        // ---- MLP hyper-connection front (batched) ----
+        for (int t = 0; t < T; ++t) {
+            size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+            cu::rmsnorm_1plus_grouped(b_h_ + th, lw.mlp_hc_norm, b_h_norm_ + th, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+        }
+        cu::quantize_x_q8_batch(b_h_norm_, kHcHiddenSize, T, b_xq_, b_dx_, s);
+        dense_gemv_batch_xq(lw.mlp_hc_down, b_xq_, b_dx_, b_hc_down_, kHcLowRank, kHcHiddenSize, T, s);
+        for (int t = 0; t < T; ++t) cu::silu_div_f32(b_hc_down_ + static_cast<size_t>(t) * kHcLowRank, kHcLowRank, static_cast<float>(kHcCount), s);
+        cu::quantize_x_q8_batch(b_hc_down_, kHcLowRank, T, b_xq_, b_dx_, s);
+        dense_gemv_batch_xq(lw.mlp_hc_up, b_xq_, b_dx_, b_hc_up_, kHcHiddenSize, kHcLowRank, T, s);
+        for (int t = 0; t < T; ++t) {
+            size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+            cu::hc_mix_input(b_h_norm_ + th, b_hc_up_ + th, b_x_mlp_ + static_cast<size_t>(t) * kHiddenSize, kHcCount, kHiddenSize, s);
+        }
+        cu::f32_gemv_batch(lw.mlp_hc_inject, b_h_norm_, b_hc_inj_mlp_, kHcCount, kHcHiddenSize, T, s);
+
+        // ---- Router / shared expert / routed experts ----
+        const bool need_cpu_x = (cfg_.cpu_fallback_frac_pct > 0 || h_experts_cached_slots_ < kNumPhysicalLayers);
+        cu::f32_gemv_batch(lw.router, b_x_mlp_, b_router_logits_, kNumExperts, kHiddenSize, T, s);
+        for (int t = 0; t < T; ++t) {
+            cu::router_softmax_topk(b_router_logits_ + static_cast<size_t>(t) * kNumExperts, kNumExperts, kNumExpertsPerTok,
+                                    b_topk_idx_ + static_cast<size_t>(t) * kNumExpertsPerTok,
+                                    b_topk_w_ + static_cast<size_t>(t) * kNumExpertsPerTok, s);
+        }
+        cudaMemcpyAsync(b_h_topk_idx_, b_topk_idx_, static_cast<size_t>(T) * kNumExpertsPerTok * sizeof(int), cudaMemcpyDeviceToHost, s);
+        cudaMemcpyAsync(b_h_topk_w_, b_topk_w_, static_cast<size_t>(T) * kNumExpertsPerTok * sizeof(float), cudaMemcpyDeviceToHost, s);
+        if (need_cpu_x) cudaMemcpyAsync(b_h_x_, b_x_mlp_, static_cast<size_t>(T) * kHiddenSize * sizeof(float), cudaMemcpyDeviceToHost, s);
+        cudaEventRecord(topk_evt_, s);
+
+        // Shared expert (batched), runs while top-k copies complete.
+        cu::quantize_x_q8_batch(b_x_mlp_, kHiddenSize, T, b_xq_, b_dx_, s);
+        dense_gate_up_batch_xq(lw.sh_gate, lw.sh_up, b_xq_, b_dx_, b_sh_gate_, kSharedIntermediate, kHiddenSize, T, s);
+        cu::f32_gemv_batch(lw.sh_gate_w, b_x_mlp_, b_sh_sg_, 1, kHiddenSize, T, s);
+        cu::quantize_x_q8_batch(b_sh_gate_, kSharedIntermediate, T, b_xq_, b_dx_, s);
+        dense_gemv_batch_xq(lw.sh_down, b_xq_, b_dx_, b_moe_out_, kHiddenSize, kSharedIntermediate, T, s);
+        for (int t = 0; t < T; ++t)
+            cu::sigmoid_scalar_mul_f32(b_sh_sg_ + t, b_moe_out_ + static_cast<size_t>(t) * kHiddenSize, kHiddenSize, s);
+        wait_event_spin(topk_evt_);
+
+        constexpr int A = kPrefillBatchCap * kNumExpertsPerTok;
+        int idx_h[A] = {};
+        float idx_w[A] = {};
+        uint8_t assignment_cpu[A] = {};
+        int assignment_u[A];
+        for (int i = 0; i < A; ++i) assignment_u[i] = -1;
+        for (int i = 0; i < T * kNumExpertsPerTok; ++i) {
+            idx_h[i] = b_h_topk_idx_[i];
+            idx_w[i] = b_h_topk_w_[i];
+        }
+        int u_of[kNumExperts];
+        for (int e = 0; e < kNumExperts; ++e) u_of[e] = -1;
+        std::vector<int> uniq;
+        std::vector<std::vector<std::pair<int, float>>> u_pairs;
+        struct CpuAssign { int t; int e; float w; };
+        std::vector<CpuAssign> cpu_assign;
+        static uint32_t cpu_frac_rr_b = 0;
+        for (int t = 0; t < T; ++t) {
+            for (int k = 0; k < kNumExpertsPerTok; ++k) {
+                int ai = t * kNumExpertsPerTok + k;
+                int e = idx_h[ai];
+                if (e < 0 || e >= kNumExperts) continue;
+                bool resident = vram_lookup_[phys * kNumExperts + e] >= 0;
+                bool staged = false;
+                if (!resident) {
+                    for (int i = 0; i < kStagingSlots; ++i) {
+                        if (staging_tag_[i].first == phys && staging_tag_[i].second == e) { staged = true; break; }
+                    }
+                }
+                bool use_cpu = false;
+                if (!resident && !staged && cfg_.cpu_fallback) {
+                    if (phys >= h_experts_cached_slots_) use_cpu = true;
+                    else if (cfg_.cpu_fallback_frac_pct > 0) {
+                        cpu_frac_rr_b++;
+                        use_cpu = static_cast<int>(cpu_frac_rr_b % 100u) < cfg_.cpu_fallback_frac_pct;
+                    }
+                }
+                if (use_cpu) {
+                    assignment_cpu[ai] = 1;
+                    cpu_assign.push_back({t, e, idx_w[ai]});
+                } else {
+                    if (u_of[e] < 0) {
+                        u_of[e] = static_cast<int>(uniq.size());
+                        uniq.push_back(e);
+                        u_pairs.emplace_back();
+                    }
+                    int u = u_of[e];
+                    u_pairs[u].push_back({t, idx_w[ai]});
+                    assignment_u[ai] = u;
+                }
+            }
+        }
+
+        for (size_t u = 0; u < uniq.size(); ++u) submit_ssd_read(phys, uniq[u], true);
+        flush_ssd_reads(true);
+        std::vector<const uint8_t*> u_ptrs(uniq.size(), nullptr);
+        std::vector<uint8_t> u_res(uniq.size(), 0);
+        for (size_t u = 0; u < uniq.size(); ++u) {
+            bool res = false, pref = false;
+            u_ptrs[u] = fetch_expert_gpu(phys, uniq[u], res, pref);
+            u_res[u] = res ? 1 : 0;
+        }
+        const int U = static_cast<int>(uniq.size());
+        int N = 0;
+        for (int u = 0; u < U; ++u) {
+            b_h_exp_ptrs_[u] = const_cast<uint8_t*>(u_ptrs[u]);
+            b_h_csr_off_[u] = N;
+            for (const auto& pr : u_pairs[u]) {
+                b_h_assign_tok_[N] = pr.first;
+                b_h_assign_w_[N] = pr.second;
+                N++;
+            }
+        }
+        b_h_csr_off_[U] = N;
+        if (U > 0) {
+            cudaMemcpyAsync(b_exp_ptrs_, b_h_exp_ptrs_, static_cast<size_t>(U) * sizeof(uint8_t*), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(b_csr_off_, b_h_csr_off_, static_cast<size_t>(U + 1) * sizeof(int), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(b_assign_tok_, b_h_assign_tok_, static_cast<size_t>(N) * sizeof(int), cudaMemcpyHostToDevice, s);
+            cudaMemcpyAsync(b_assign_w_, b_h_assign_w_, static_cast<size_t>(N) * sizeof(float), cudaMemcpyHostToDevice, s);
+            cu::quantize_x_q8_batch(b_x_mlp_, kHiddenSize, T, b_xq_, b_dx_, s);
+            cu::q4_g32_experts_gate_up_xq_batch(b_exp_ptrs_, b_csr_off_, b_assign_tok_, U, b_xq_, b_dx_,
+                                                b_exp_inter_, kMoeIntermediate, kHiddenSize, s);
+            cu::quantize_x_q8_batch(b_exp_inter_, kMoeIntermediate, N, b_int_xq_, b_int_dx_, s);
+            cu::q4_g32_experts_down_xq_batch(b_exp_ptrs_, b_csr_off_, b_assign_tok_, b_assign_w_, U,
+                                             b_int_xq_, b_int_dx_, b_moe_out_, kHiddenSize, kMoeIntermediate, s);
+        }
+
+        // CPU fallback experts for any assignment sent to host.
+        const int ncpu = static_cast<int>(cpu_assign.size());
+        if (ncpu > 0) {
+            total_cpu_experts_.fetch_add(static_cast<uint64_t>(ncpu), std::memory_order_relaxed);
+            // No stream sync here: b_h_x_ was copied before topk_evt_ (already waited)
+            // and the CPU experts run while the GPU executes the shared/routed experts.
+            std::vector<const uint8_t*> host_ptr(ncpu, nullptr);
+            std::vector<int> host_req(ncpu, -1);
+            if (static_cast<int>(cpu_expert_tmp_.size()) < ncpu) cpu_expert_tmp_.resize(ncpu);
+            for (int c = 0; c < ncpu; ++c) {
+                int e = cpu_assign[c].e;
+                if (phys < h_experts_cached_slots_) {
+                    host_ptr[c] = h_experts_ram_ + (static_cast<size_t>(phys) * kNumExperts + e) * exp_hdr_.expert_stride;
+                } else {
+                    if (cpu_expert_tmp_[c].size() < exp_hdr_.expert_stride) cpu_expert_tmp_[c].resize(exp_hdr_.expert_stride);
+                    host_req[c] = ssd_reader_.request(static_cast<uint64_t>(phys) * kNumExperts + e);
+                }
+            }
+            for (int c = 0; c < ncpu; ++c) {
+                if (host_ptr[c]) continue;
+                int e = cpu_assign[c].e;
+                bool loaded = false;
+                if (host_req[c] >= 0) {
+                    if (ssd_reader_.wait(host_req[c])) {
+                        std::memcpy(cpu_expert_tmp_[c].data(), ssd_reader_.data(host_req[c]), exp_hdr_.expert_stride);
+                        loaded = true;
+                        total_ssd_expert_reads_.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ssd_reader_.release(host_req[c]);
+                }
+                if (!loaded) {
+                    bool from_ram = false;
+                    load_expert_bytes_to_host(phys, e, cpu_expert_tmp_[c].data(), from_ram);
+                }
+                host_ptr[c] = cpu_expert_tmp_[c].data();
+            }
+            std::vector<float> parts(static_cast<size_t>(ncpu) * kHiddenSize, 0.0f);
+            std::vector<std::thread> ths;
+            ths.reserve(ncpu);
+            for (int c = 0; c < ncpu; ++c) {
+                const uint8_t* ep = host_ptr[c];
+                float* outp = parts.data() + static_cast<size_t>(c) * kHiddenSize;
+                const float* xin = b_h_x_ + static_cast<size_t>(cpu_assign[c].t) * kHiddenSize;
+                float w = cpu_assign[c].w;
+                ths.emplace_back([ep, xin, outp, w] { cpu_expert_forward(ep, xin, outp, w); });
+            }
+            for (auto& th : ths) th.join();
+            std::memset(b_h_cpu_out_, 0, static_cast<size_t>(T) * kHiddenSize * sizeof(float));
+            bool touched[kPrefillBatchCap] = {};
+            for (int c = 0; c < ncpu; ++c) {
+                int tt = cpu_assign[c].t;
+                touched[tt] = true;
+                float* dst = b_h_cpu_out_ + static_cast<size_t>(tt) * kHiddenSize;
+                const float* src = parts.data() + static_cast<size_t>(c) * kHiddenSize;
+                for (int i = 0; i < kHiddenSize; ++i) dst[i] += src[i];
+            }
+            cudaMemcpyAsync(b_cpu_out_, b_h_cpu_out_, static_cast<size_t>(T) * kHiddenSize * sizeof(float), cudaMemcpyHostToDevice, s);
+            for (int t = 0; t < T; ++t) {
+                if (!touched[t]) continue;
+                cu::add_inplace_f32(b_moe_out_ + static_cast<size_t>(t) * kHiddenSize,
+                                    b_cpu_out_ + static_cast<size_t>(t) * kHiddenSize, kHiddenSize, 1.0f, s);
+            }
+        }
+
+        // MLP residual inject per token.
+        for (int t = 0; t < T; ++t) {
+            size_t th = static_cast<size_t>(t) * kHcHiddenSize;
+            cu::hc_inject_residual(b_h_ + th, b_moe_out_ + static_cast<size_t>(t) * kHiddenSize,
+                                   b_hc_inj_mlp_ + static_cast<size_t>(t) * kHcCount, b_h_ + th, kHcCount, kHiddenSize, s);
+        }
+
+        // Residency telemetry (per token, in order).
+        uint8_t was_res_tok[A] = {};
+        for (int i = 0; i < T * kNumExpertsPerTok; ++i) {
+            int u = assignment_u[i];
+            if (u >= 0 && u < U) was_res_tok[i] = u_res[u];
+            else if (!assignment_cpu[i]) was_res_tok[i] = 0;
+        }
+        for (int t = 0; t < T; ++t) {
+            residency_.record_activations(phys, &prev_idx[static_cast<size_t>(t) * kNumExpertsPerTok], kNumExpertsPerTok,
+                &idx_h[t * kNumExpertsPerTok], kNumExpertsPerTok, &was_res_tok[t * kNumExpertsPerTok],
+                true, nullptr, prev_phys[t], false);
+            prev_phys[t] = phys;
+            std::memcpy(&prev_idx[static_cast<size_t>(t) * kNumExpertsPerTok], &idx_h[t * kNumExpertsPerTok],
+                        kNumExpertsPerTok * sizeof(int));
+        }
+        for (int k = 0; k < kNumExpertsPerTok; ++k) last_topk_[l][k] = idx_h[(T - 1) * kNumExpertsPerTok + k];
+        last_topk_valid_[l] = 1;
+    }
+
+    // Leave the last token hidden state in d_h_ for decode / MTP / logits.
+    cudaMemcpyAsync(d_h_, b_h_ + static_cast<size_t>(T - 1) * kHcHiddenSize, kHcHiddenSize * sizeof(float), cudaMemcpyDeviceToDevice, s);
+    for (int i = 0; i < T; ++i) residency_.advance_step();
+
+    if (compute_logits) {
+        cu::rmsnorm_1plus_grouped(d_h_, final_hc_norm_, d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+        cu::quantize_x_q8(d_h_norm_, kHcHiddenSize, d_xq_, d_xdq_, s);
+        dense_gemv_silu_div_xq(final_hc_down_, d_xq_, d_xdq_, d_hc_down_, kHcLowRank, kHcHiddenSize, static_cast<float>(kHcCount), s);
+        cu::quantize_x_q8(d_hc_down_, kHcLowRank, d_xq_, d_xdq_, s);
+        dense_gemv_xq(final_hc_up_, d_xq_, d_xdq_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
+        cu::hc_mix_input(d_h_norm_, d_hc_up_, d_x_, kHcCount, kHiddenSize, s);
+        cu::q8_0_gemv(lm_head_, d_x_, d_logits_, kVocabSize, kHiddenSize, s);
+    }
 }
 
 GenerateStats AgnesEngine::generate(
@@ -1791,24 +2448,47 @@ GenerateStats AgnesEngine::generate(
         img_cursor = static_cast<int>(std::lower_bound(params.image_token_positions.begin(),
             params.image_token_positions.end(), prefill_from) - params.image_token_positions.begin());
     }
-    for (int i = prefill_from; i < n_prompt; ++i) {
-        int p2 = (i >= 2) ? prompt_ids[i - 2] : kTokEndOfText;
-        int p1 = (i >= 1) ? prompt_ids[i - 1] : kTokEndOfText;
-        int c  = prompt_ids[i];
-        int pt = i, ph = i, pw = i;
-        if (i < static_cast<int>(params.mrope_positions.size())) {
-            pt = params.mrope_positions[i][0];
-            ph = params.mrope_positions[i][1];
-            pw = params.mrope_positions[i][2];
+    static const bool batch_prefill_enabled = []() {
+        const char* v = std::getenv("AGNES_BATCH_PREFILL");
+        return !(v && v[0] == '0');
+    }();
+    const int prefill_chunk = std::max(1, std::min(kPrefillBatchCap, cfg_.prefill_batch_max));
+    const bool batch_prefill_ok = batch_prefill_enabled && prefill_chunk >= 2 && !trace_ &&
+        params.mrope_positions.empty() && params.image_token_positions.empty() && params.extra_image_embeds.empty();
+    if (batch_prefill_ok && n_prompt - prefill_from >= 2) {
+        int i = prefill_from;
+        while (i < n_prompt) {
+            int T = std::min(prefill_chunk, n_prompt - i);
+            if (T < 2) {
+                int p2 = (i >= 2) ? prompt_ids[i - 2] : kTokEndOfText;
+                int p1 = (i >= 1) ? prompt_ids[i - 1] : kTokEndOfText;
+                forward_token(p2, p1, prompt_ids[i], i, i, i, i, nullptr, i == n_prompt - 1);
+                ++i;
+            } else {
+                prefill_batch(prompt_ids, i, T, i + T == n_prompt);
+                i += T;
+            }
         }
-        const float* img_emb = nullptr;
-        if (img_cursor < static_cast<int>(params.image_token_positions.size()) &&
-            params.image_token_positions[img_cursor] == i &&
-            static_cast<size_t>((img_cursor + 1) * kHiddenSize) <= params.extra_image_embeds.size()) {
-            img_emb = params.extra_image_embeds.data() + static_cast<size_t>(img_cursor) * kHiddenSize;
-            img_cursor++;
+    } else {
+        for (int i = prefill_from; i < n_prompt; ++i) {
+            int p2 = (i >= 2) ? prompt_ids[i - 2] : kTokEndOfText;
+            int p1 = (i >= 1) ? prompt_ids[i - 1] : kTokEndOfText;
+            int c  = prompt_ids[i];
+            int pt = i, ph = i, pw = i;
+            if (i < static_cast<int>(params.mrope_positions.size())) {
+                pt = params.mrope_positions[i][0];
+                ph = params.mrope_positions[i][1];
+                pw = params.mrope_positions[i][2];
+            }
+            const float* img_emb = nullptr;
+            if (img_cursor < static_cast<int>(params.image_token_positions.size()) &&
+                params.image_token_positions[img_cursor] == i &&
+                static_cast<size_t>((img_cursor + 1) * kHiddenSize) <= params.extra_image_embeds.size()) {
+                img_emb = params.extra_image_embeds.data() + static_cast<size_t>(img_cursor) * kHiddenSize;
+                img_cursor++;
+            }
+            forward_token(p2, p1, c, i, pt, ph, pw, img_emb, i == n_prompt - 1);
         }
-        forward_token(p2, p1, c, i, pt, ph, pw, img_emb, i == n_prompt - 1);
     }
     active_ctx_len_.store(n_prompt);
     // Keep host copy of the final prompt logits for the prefix cache snapshot
@@ -1863,7 +2543,8 @@ GenerateStats AgnesEngine::generate(
     // Reasoning budget: when the prompt ends in  thinking, count generated thinking
     // tokens and force </think> after the budget expires. Reserve 32 tokens for the
     // final answer so a long thinking loop cannot consume the whole reply.
-    bool think_budget_active = (prompt_ids[n_prompt - 1] == kTokThinkOpen) && params.reasoning_budget >= 0;
+    if (params.json_mode) json_grammar_.reset();
+    bool think_budget_active = (prompt_ids[n_prompt - 1] == kTokThinkOpen) && params.reasoning_budget >= 0 && !params.json_mode;
     int think_remaining = think_budget_active ? std::max(0, std::min(params.reasoning_budget, std::max(0, max_new - 32))) : 0;
 
     for (int step = 0; step < max_new; ++step) {
@@ -2028,6 +2709,77 @@ bool AgnesEngine::load_prefix_cache(const std::string& path, std::string* err) {
     if (!ok) { if (err) *err = "invalid prefix cache: " + path; return false; }
     sys_prefix_ids_ = std::move(ids);
     sys_prefix_state_ = std::move(state);
+    return true;
+}
+
+bool AgnesEngine::save_prompt_cache(const std::string& path, std::string* err) const {
+    const std::string tmp = path + ".tmp";
+    FILE* f = std::fopen(tmp.c_str(), "wb");
+    if (!f) { if (err) *err = "cannot open " + tmp; return false; }
+    const uint32_t magic = 0x43504E41u; // "ANPC"
+    const uint32_t version = 1;
+    uint32_t count = 0;
+    for (const auto& e : prompt_cache_) {
+        if (!e.ids.empty() && !e.state.empty()) count++;
+    }
+    bool ok = std::fwrite(&magic, sizeof(magic), 1, f) == 1 &&
+              std::fwrite(&version, sizeof(version), 1, f) == 1 &&
+              std::fwrite(&count, sizeof(count), 1, f) == 1;
+    for (const auto& e : prompt_cache_) {
+        if (!ok || e.ids.empty() || e.state.empty()) continue;
+        uint32_t n_ids = static_cast<uint32_t>(e.ids.size());
+        uint64_t n_state = static_cast<uint64_t>(e.state.size());
+        ok = std::fwrite(&e.image_sig, sizeof(e.image_sig), 1, f) == 1 &&
+             std::fwrite(&n_ids, sizeof(n_ids), 1, f) == 1 &&
+             std::fwrite(&n_state, sizeof(n_state), 1, f) == 1 &&
+             std::fwrite(e.ids.data(), sizeof(int), n_ids, f) == n_ids &&
+             std::fwrite(e.state.data(), 1, static_cast<size_t>(n_state), f) == static_cast<size_t>(n_state);
+    }
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok) {
+        if (err) *err = "write failed: " + tmp;
+        std::remove(tmp.c_str());
+        return false;
+    }
+    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
+        if (err) *err = "rename failed: " + path;
+        return false;
+    }
+    return true;
+}
+
+bool AgnesEngine::load_prompt_cache(const std::string& path, std::string* err) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) { if (err) *err = "cannot open " + path; return false; }
+    const uint32_t magic = 0x43504E41u;
+    uint32_t file_magic = 0, version = 0, count = 0;
+    bool ok = std::fread(&file_magic, sizeof(file_magic), 1, f) == 1 && file_magic == magic &&
+              std::fread(&version, sizeof(version), 1, f) == 1 && version == 1 &&
+              std::fread(&count, sizeof(count), 1, f) == 1 && count <= 64;
+    const size_t want_state = state_bytes();
+    std::vector<PromptStateCache> loaded;
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        PromptStateCache e;
+        uint32_t n_ids = 0;
+        uint64_t n_state = 0;
+        ok = std::fread(&e.image_sig, sizeof(e.image_sig), 1, f) == 1 &&
+             std::fread(&n_ids, sizeof(n_ids), 1, f) == 1 &&
+             std::fread(&n_state, sizeof(n_state), 1, f) == 1 &&
+             n_ids > 0 && n_ids < (1u << 24) && n_state == want_state;
+        if (!ok) break;
+        e.ids.resize(n_ids);
+        e.state.resize(static_cast<size_t>(n_state));
+        ok = std::fread(e.ids.data(), sizeof(int), n_ids, f) == n_ids &&
+             std::fread(e.state.data(), 1, e.state.size(), f) == e.state.size();
+        if (ok) loaded.push_back(std::move(e));
+    }
+    std::fclose(f);
+    if (!ok) { if (err) *err = "invalid prompt cache: " + path; return false; }
+    const int max_slots = std::max(1, cfg_.prompt_cache_slots);
+    if (static_cast<int>(loaded.size()) > max_slots) loaded.resize(static_cast<size_t>(max_slots));
+    prompt_cache_ = std::move(loaded);
+    prompt_cache_tick_ = 1;
+    for (auto& e : prompt_cache_) e.stamp = prompt_cache_tick_++;
     return true;
 }
 

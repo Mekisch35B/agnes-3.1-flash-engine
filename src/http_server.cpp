@@ -279,6 +279,17 @@ static bool attach_images_to_params(
     return true;
 }
 
+static void parse_response_format(const JsonValue& req, GenerateParams& gp) {
+    if (req.has("response_format")) {
+        const JsonValue& rf = req.at("response_format");
+        if (rf.is_obj()) {
+            std::string t = rf.at("type").get_str("");
+            if (t == "json_object" || t == "json_schema") gp.json_mode = true;
+        }
+    }
+    if (req.has("json_mode") && req.at("json_mode").get_bool(false)) gp.json_mode = true;
+}
+
 static void parse_sampling_penalties(const JsonValue& req, GenerateParams& gp) {
     if (req.has("repeat_penalty")) gp.repeat_penalty = static_cast<float>(req.at("repeat_penalty").get_num(gp.repeat_penalty));
     else if (req.has("repetition_penalty")) gp.repeat_penalty = static_cast<float>(req.at("repetition_penalty").get_num(gp.repeat_penalty));
@@ -324,6 +335,8 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
     gp.top_p = static_cast<float>(req.at("top_p").get_num(0.95));
     gp.top_k = static_cast<int>(req.at("top_k").get_int(20));
     parse_sampling_penalties(req, gp);
+    parse_response_format(req, gp);
+    if (gp.json_mode) eff = "off"; // constrained JSON must not start inside a think block
 
     // Open the stream early so the client sees headers while the image encodes.
     bool sse_open = false;
@@ -552,6 +565,7 @@ void HttpServer::handle_openai_completions(int fd, const JsonValue& req) {
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     gp.top_p = static_cast<float>(req.at("top_p").get_num(0.95));
     parse_sampling_penalties(req, gp);
+    parse_response_format(req, gp);
     bool stream = req.at("stream").get_bool(false);
     std::string cid = "cmpl-" + std::to_string(now_us());
 
@@ -629,6 +643,8 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     gp.max_new_tokens = static_cast<int>(req.at("max_tokens").get_int(512));
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     parse_sampling_penalties(req, gp);
+    parse_response_format(req, gp);
+    if (gp.json_mode) eff = "off";
     bool sse_open = false;
     if (stream) { send_sse_headers(fd); sse_open = true; }
     std::vector<int> img_counts;
@@ -906,6 +922,8 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
     gp.max_new_tokens = static_cast<int>(req.at("max_output_tokens").get_int(512));
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     parse_sampling_penalties(req, gp);
+    parse_response_format(req, gp);
+    if (gp.json_mode) eff = "off";
     bool stream = req.at("stream").get_bool(false);
 
     bool sse_open = false;

@@ -66,6 +66,9 @@ All settings are optional. Use a command-line flag or an environment variable.
 | API key (optional) | `--api-key` | `AGNES_API_KEY` | off |
 | Max waiting requests | `--max-queue` | `AGNES_MAX_QUEUE` | `8` |
 | Image detail cap (pixels) | — | `AGNES_VISION_MAX_PIXELS` | `147456` |
+| Host-RAM expert slots | `--expert-ram-slots` | `AGNES_EXPERT_RAM_SLOTS` | auto |
+| Prompt cache file | `--prompt-cache-file` | `AGNES_PROMPT_CACHE_FILE` | off |
+| Prefill batch chunk | `--prefill-chunk` | `AGNES_PREFILL_CHUNK` | `8` |
 
 Run `./build/agnes-server --help` for the full flag list.
 
@@ -78,11 +81,46 @@ about linearly with pixel count: about 3 s at 147,456, 7.5 s at 262,144 (512x512
 28 s at 589,824 (768x768) on a 20-thread CPU. The model file allows much larger
 images; raise the cap only if you need the detail.
 
+Expert blocks that do not fit in host RAM are read from disk with a parallel
+read-ahead reader (8 threads, aligned buffers, direct I/O when the file layout
+allows it) and uploaded to the GPU as each read lands. Limit the host-RAM expert
+slots with `--expert-ram-slots` / `AGNES_EXPERT_RAM_SLOTS` to reserve memory.
+
 Encoded images are cached in memory (16 entries). The same image in a chat history
 is free after the first turn, also when it arrives in a different base64 wrapper with
 the same pixels. The vision weights (about 490 MB) stay in RAM after the first image.
 Use `POST /api/control/vision` with `{"unload":true}` to free them, or
 `{"clear_cache":true}` to drop cached embeddings.
+
+### Prompt cache on disk
+
+Set `--prompt-cache-file PATH` (or `AGNES_PROMPT_CACHE_FILE`) to save the recent prompt
+states to a file when the server stops and load them again on the next start. This keeps
+the prompt cache across restarts, so a new session does not prefill a known chat again.
+The file is about 300 MB for each cached prompt (up to the prompt-cache slot count).
+
+### Batched prompt prefill
+
+Text-only prompts are prefilled in chunks of up to 8 tokens. Each chunk batches the dense
+projections, the shared expert and the routed experts (one weight read per unique expert),
+while DeltaNet/QSA state updates stay in token order. Set `--prefill-chunk N`
+(`AGNES_PREFILL_CHUNK`, range 1..8) to change the chunk size. `N=1` or
+`AGNES_BATCH_PREFILL=0` turns batching off for A/B tests. Image prompts and MTP still use
+the token-by-token path.
+
+### JSON mode
+
+Set `response_format` to `{"type":"json_object"}` (or send `"json_mode": true`). The
+sampler masks the vocabulary so the reply is one valid JSON value, for example
+`{ "name": "Alice", "age": 30 }`. In JSON mode the server turns thinking off so the
+JSON starts at once. Schemas are not enforced by the mask; only JSON syntax is.
+
+### Expert I/O and CPU fallback overlap
+
+Experts are read from SSD with a small parallel `pread` pool (8 threads, aligned buffers).
+On SSD-backed setups, files are read for the whole layer before the experts run, and CPU
+fallback experts compute on host threads while the GPU runs the queued experts. Both the
+single-token and batched prefill paths use this overlap. The KV cache stays in FP16.
 
 ### API key and request limit
 

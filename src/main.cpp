@@ -21,9 +21,12 @@ int main(int argc, char** argv) {
     if (const char* v = std::getenv("AGNES_MODEL_DIR")) cfg.model_dir = v;
     if (const char* v = std::getenv("AGNES_PACK_DIR")) cfg.pack_dir = v;
     if (const char* v = std::getenv("AGNES_PROMPT_CACHE_SLOTS")) cfg.prompt_cache_slots = std::atoi(v);
+    if (const char* v = std::getenv("AGNES_EXPERT_RAM_SLOTS")) cfg.expert_ram_slots = std::atoi(v);
+    if (const char* v = std::getenv("AGNES_PREFILL_CHUNK")) cfg.prefill_batch_max = std::atoi(v);
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string warm_prefix_file;
+    std::string prompt_cache_file = std::getenv("AGNES_PROMPT_CACHE_FILE") ? std::getenv("AGNES_PROMPT_CACHE_FILE") : "";
     std::string api_key = std::getenv("AGNES_API_KEY") ? std::getenv("AGNES_API_KEY") : "";
     size_t max_queue = std::getenv("AGNES_MAX_QUEUE") ? static_cast<size_t>(std::atoll(std::getenv("AGNES_MAX_QUEUE"))) : 8;
     auto prefix_cache_path = []() -> std::string {
@@ -54,6 +57,9 @@ int main(int argc, char** argv) {
         else if (a == "--no-graphs") cfg.use_cuda_graphs = false;
         else if (a == "--warm-prefix-file" && i + 1 < argc) warm_prefix_file = argv[++i];
         else if (a == "--prompt-cache-slots" && i + 1 < argc) cfg.prompt_cache_slots = std::atoi(argv[++i]);
+        else if (a == "--prompt-cache-file" && i + 1 < argc) prompt_cache_file = argv[++i];
+        else if (a == "--expert-ram-slots" && i + 1 < argc) cfg.expert_ram_slots = std::atoi(argv[++i]);
+        else if (a == "--prefill-chunk" && i + 1 < argc) cfg.prefill_batch_max = std::atoi(argv[++i]);
         else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
         else if (a == "--max-queue" && i + 1 < argc) max_queue = static_cast<size_t>(std::atoll(argv[++i]));
         else if (a == "--help" || a == "-h") {
@@ -64,7 +70,8 @@ int main(int argc, char** argv) {
                         "                    [--cpu-fallback-frac 0] [--no-cpu-fallback]\n"
                         "                    [--adapt-min-gain 0.5] [--adapt-swaps 512] [--rebalance 64] [--no-adapt-async]\n"
                         "                    [--promote 96] [--prompt-cache-slots 3] [--api-key KEY] [--max-queue 8]\n"
-                        "                    Env: AGNES_VISION_MAX_PIXELS (default 147456), AGNES_PROMPT_CACHE_SLOTS, AGNES_API_KEY, AGNES_MAX_QUEUE\n");
+                        "                    [--expert-ram-slots N] [--prompt-cache-file FILE] [--prefill-chunk N]\n"
+                        "                    Env: AGNES_VISION_MAX_PIXELS (default 147456), AGNES_PROMPT_CACHE_SLOTS, AGNES_API_KEY, AGNES_MAX_QUEUE, AGNES_EXPERT_RAM_SLOTS, AGNES_PROMPT_CACHE_FILE, AGNES_PREFILL_CHUNK\n");
             return 0;
         }
     }
@@ -111,6 +118,14 @@ int main(int argc, char** argv) {
             }
         }
     }
+    if (!prompt_cache_file.empty() && access(prompt_cache_file.c_str(), R_OK) == 0) {
+        std::string perr;
+        if (engine.load_prompt_cache(prompt_cache_file, &perr)) {
+            std::printf("Loaded prompt cache: %s\n", prompt_cache_file.c_str());
+        } else {
+            std::printf("Ignoring prompt cache: %s\n", perr.c_str());
+        }
+    }
 
     agnes::HttpServer server(engine);
     server.set_api_key(api_key);
@@ -125,6 +140,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     server.wait_until_stopped();
+    if (!prompt_cache_file.empty()) {
+        std::string perr;
+        if (engine.save_prompt_cache(prompt_cache_file, &perr)) {
+            std::printf("Saved prompt cache: %s\n", prompt_cache_file.c_str());
+        } else {
+            std::printf("WARNING: failed to save prompt cache: %s\n", perr.c_str());
+        }
+    }
     engine.save_profile();
     return 0;
 }

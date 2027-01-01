@@ -1,7 +1,9 @@
 #pragma once
 
 #include "common.hpp"
+#include "expert_reader.hpp"
 #include "json.hpp"
+#include "json_grammar.hpp"
 #include "mtp_gate.hpp"
 #include "ngram_store.hpp"
 #include "pack_format.hpp"
@@ -46,6 +48,10 @@ struct EngineConfig {
     bool use_cuda_graphs = true;
     // Number of recent prompt states kept for prefix reuse (each costs ~300 MB RAM).
     int prompt_cache_slots = 3;
+    // Cap the host-RAM expert slots (-1 = auto). Lower values move more experts to the SSD tier.
+    int expert_ram_slots = -1;
+    // Chunk size for batched prompt prefill (1 disables batching, max 8).
+    int prefill_batch_max = 8;
 };
 
 struct GenerateParams {
@@ -71,6 +77,8 @@ struct GenerateParams {
     // Reasoning budget (llama.cpp-style): force </think> when the thinking
     // block reaches this many generated tokens. -1 = unrestricted, 0 = immediate end.
     int reasoning_budget = 256;
+    // Constrain output to a single valid JSON value (response_format json_object).
+    bool json_mode = false;
 };
 
 struct GenerateStats {
@@ -117,6 +125,11 @@ public:
     bool prewarm_prefix(const std::vector<int>& prefix_ids);
     bool save_prefix_cache(const std::string& path, std::string* err = nullptr) const;
     bool load_prefix_cache(const std::string& path, std::string* err = nullptr);
+
+    // Prompt state cache spill: save recent prompt states to disk and load them at startup.
+    // Lets a restart keep the prompt cache (tiered RAM + SSD prefix cache).
+    bool save_prompt_cache(const std::string& path, std::string* err = nullptr) const;
+    bool load_prompt_cache(const std::string& path, std::string* err = nullptr);
 
 private:
     struct GpuTensor {
@@ -273,6 +286,45 @@ private:
     std::vector<int> vram_lookup_;
     // Staging ring in GPU VRAM for on-demand misses & predictive prefetches
     static constexpr int kStagingSlots = 64;
+    static constexpr int kPrefillBatchCap = 8;
+    // Batched prompt prefill buffers (lazy allocation).
+    bool batch_init_ = false;
+    bool ensure_batch_buffers();
+    void prefill_batch(const std::vector<int>& prompt_ids, int start, int T, bool compute_logits);
+    float *b_h_ = nullptr, *b_h_norm_ = nullptr, *b_hc_down_ = nullptr, *b_hc_up_ = nullptr, *b_hc_inj_ = nullptr;
+    float *b_x_ = nullptr, *b_x_mlp_ = nullptr, *b_hc_down_mlp_ = nullptr, *b_hc_inj_mlp_ = nullptr;
+    float *b_qkv_ = nullptr, *b_z_ = nullptr, *b_a_ = nullptr, *b_b_ = nullptr, *b_conv_ = nullptr;
+    float *b_attn_out_ = nullptr, *b_block_out_ = nullptr;
+    float *b_attn_q_ = nullptr, *b_attn_k_ = nullptr, *b_attn_v_ = nullptr, *b_attn_norm_ = nullptr, *b_gate_ = nullptr;
+    float *b_router_logits_ = nullptr, *b_moe_out_ = nullptr, *b_sh_gate_ = nullptr, *b_sh_sg_ = nullptr;
+    float *b_ple_in_ = nullptr, *b_ple_k_ = nullptr, *b_ple_v_ = nullptr, *b_ple_kn_ = nullptr;
+    float *b_ple_qn_ = nullptr, *b_ple_gv_ = nullptr, *b_ple_gvn_ = nullptr, *b_ple_out_ = nullptr;
+    int* b_topk_idx_ = nullptr; float* b_topk_w_ = nullptr;
+    int8_t *b_xq_ = nullptr, *b_int_xq_ = nullptr;
+    float *b_dx_ = nullptr, *b_dx2_ = nullptr, *b_int_dx_ = nullptr;
+    float* b_exp_inter_ = nullptr;
+    float *b_cpu_out_ = nullptr, *b_h_cpu_out_ = nullptr;
+    uint8_t** b_exp_ptrs_ = nullptr;
+    int *b_csr_off_ = nullptr, *b_assign_tok_ = nullptr; float* b_assign_w_ = nullptr;
+    int* b_h_topk_idx_ = nullptr; float *b_h_topk_w_ = nullptr, *b_h_x_ = nullptr, *b_h_moe_ = nullptr;
+    uint8_t** b_h_exp_ptrs_ = nullptr; int* b_h_csr_off_ = nullptr; int* b_h_assign_tok_ = nullptr; float* b_h_assign_w_ = nullptr;
+    // Grammar-constrained decoding state and mask buffers.
+    JsonGrammar json_grammar_;
+    std::vector<uint8_t> grammar_mask_;
+    uint8_t* d_grammar_mask_ = nullptr;
+    // Pipelined SSD reader: parallel preads into aligned pinned host buffers.
+    ExpertReader ssd_reader_;
+    struct SsdPending {
+        int phys = -1;
+        int exp = -1;
+        int req = -1;
+        bool demand = false;
+    };
+    std::vector<SsdPending> ssd_pending_;
+    std::array<int, kStagingSlots> staging_host_req_{};
+    std::array<cudaEvent_t, kStagingSlots> staging_upload_done_{};
+    bool submit_ssd_read(int phys_slot, int exp_id, bool demand);
+    void flush_ssd_reads(bool wait_demand_only);
     static constexpr int kAttnSplits = 8;
     uint8_t* d_staging_pool_ = nullptr;
     int staging_cursor_ = 0;

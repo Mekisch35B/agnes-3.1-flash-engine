@@ -47,6 +47,7 @@ add_library(agnes_core STATIC
     src/tokenizer.cpp
     src/chat_encoder.cpp
     src/multimodal.cpp
+    src/expert_reader.cpp
     src/ngram_store.cpp
     src/residency.cpp
     src/kernels.cu

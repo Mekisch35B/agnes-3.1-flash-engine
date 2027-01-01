@@ -77,6 +77,14 @@ cmake --build build -j"$(nproc)"
 
 `AGNES_NATIVE=OFF` removes `-march=native`, so the CPU code is also portable. See the [CUDA GPU list](https://developer.nvidia.com/cuda-gpus) for your compute capability. A binary that includes a PTX fallback (for example `89-virtual`) also runs on newer GPUs, with a slower first start.
 
+### Troubleshooting
+
+- `ERROR: port 8080 ... already in use`: another `agnes-server` is still running. Stop it or set `PORT=8081`.
+- `invalid or old-format ngram.bin header`: the pack was made by an older engine version. Run `./pack.sh` again to rebuild `ngram.bin`.
+- `failed to open .../dense.bin` or `.../experts.bin`: the pack folder is incomplete. Run `./pack.sh` again.
+- `model directory is not set`: pass `--model-dir` / `--pack-dir`, or set `MODEL_DIR` / `PACK_DIR` for the scripts.
+- `CUDA architecture ... is not supported`: this engine needs SM 61 or newer. See [Portable build](#portable-build).
+
 ### What was verified
 
 `AUDIT.md` lists the bugs that were found and fixed. It also records the manual quality checks, such as `17*23` -> `391` and correct tool-call output. Those checks were done on the author's machine with the model files above. They are not part of an automated test suite. Speed and quality numbers depend on your GPU, disk, and model build.

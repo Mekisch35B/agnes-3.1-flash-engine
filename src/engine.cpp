@@ -1756,11 +1756,21 @@ GenerateStats AgnesEngine::generate(
     st.prompt_tokens = n_prompt;
     reset_penalty_history(prompt_ids, n_prompt, params);
 
-    // Reuse cached prompt state when the cached prompt is a prefix of this prompt (no images)
+    // Signature of the image embeddings; the cached state is valid only for the same images.
+    uint64_t img_sig = 0;
+    if (!params.extra_image_embeds.empty()) {
+        uint64_t h = 1469598103934665603ULL;
+        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(params.extra_image_embeds.data());
+        size_t nb = params.extra_image_embeds.size() * sizeof(float);
+        for (size_t b = 0; b < nb; ++b) { h ^= bytes[b]; h *= 1099511628211ULL; }
+        img_sig = h ? h : 1;
+    }
+    // Reuse cached prompt state when the cached prompt is a prefix of this prompt.
+    // Image prompts are cached too; the signature check keeps them apart.
     int prefill_from = 0;
     bool restored = false;
-    if (params.extra_image_embeds.empty() && params.image_token_positions.empty() &&
-        !cached_prefix_ids_.empty() && cached_state_.size() >= 1024 &&
+    if (!cached_prefix_ids_.empty() && cached_state_.size() >= 1024 &&
+        cached_image_sig_ == img_sig &&
         cached_prefix_ids_.size() <= static_cast<size_t>(n_prompt) &&
         std::equal(cached_prefix_ids_.begin(), cached_prefix_ids_.end(), prompt_ids.begin())) {
         if (restore_state(cached_state_)) {
@@ -1768,8 +1778,7 @@ GenerateStats AgnesEngine::generate(
             restored = true;
         }
     }
-    if (!restored && params.extra_image_embeds.empty() && params.image_token_positions.empty() &&
-        !sys_prefix_ids_.empty() && !sys_prefix_state_.empty() &&
+    if (!restored && !sys_prefix_ids_.empty() && !sys_prefix_state_.empty() &&
         sys_prefix_ids_.size() < static_cast<size_t>(n_prompt) &&
         std::equal(sys_prefix_ids_.begin(), sys_prefix_ids_.end(), prompt_ids.begin())) {
         if (restore_state(sys_prefix_state_)) {
@@ -1778,7 +1787,12 @@ GenerateStats AgnesEngine::generate(
     }
 
     // 1. Prefill prompt tokens (updating KV/DeltaNet/PLE/indexer state)
+    // Skip image embeddings that are already part of the restored prefix.
     int img_cursor = 0;
+    if (prefill_from > 0 && !params.image_token_positions.empty()) {
+        img_cursor = static_cast<int>(std::lower_bound(params.image_token_positions.begin(),
+            params.image_token_positions.end(), prefill_from) - params.image_token_positions.begin());
+    }
     for (int i = prefill_from; i < n_prompt; ++i) {
         int p2 = (i >= 2) ? prompt_ids[i - 2] : kTokEndOfText;
         int p1 = (i >= 1) ? prompt_ids[i - 1] : kTokEndOfText;
@@ -1805,8 +1819,9 @@ GenerateStats AgnesEngine::generate(
     }
 
     // Snapshot prompt state so the next request with the same prefix skips prefill
-    if (n_prompt >= 8 && params.extra_image_embeds.empty()) {
+    if (n_prompt >= 8) {
         cached_prefix_ids_.assign(prompt_ids.begin(), prompt_ids.begin() + n_prompt);
+        cached_image_sig_ = img_sig;
         snapshot_state(cached_state_);
     }
 

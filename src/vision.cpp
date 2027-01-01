@@ -12,6 +12,9 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 extern char** environ;
 
@@ -77,42 +80,91 @@ const BlockQ8_0* VisionEncoder::get_q8(const std::string& name) const {
     return reinterpret_cast<const BlockQ8_0*>(blob_.data() + it->second.offset);
 }
 
+void VisionEncoder::parallel_for_range(int n, const std::function<void(int, int)>& fn) {
+    int hw = std::max(1, static_cast<int>(std::thread::hardware_concurrency()));
+    int nt = std::max(1, std::min(n, hw));
+    if (nt <= 1) { fn(0, n); return; }
+    std::vector<std::thread> ws;
+    ws.reserve(static_cast<size_t>(nt));
+    for (int t = 0; t < nt; ++t) {
+        int o0 = (n * t) / nt;
+        int o1 = (n * (t + 1)) / nt;
+        ws.emplace_back([&, o0, o1]() { fn(o0, o1); });
+    }
+    for (auto& w : ws) w.join();
+}
+
 void VisionEncoder::matmul_q8_f32(const BlockQ8_0* W, const float* x, const float* b, float* y, int seq, int out_d, int in_d) {
     // The packer quantizes each tensor as one flat stream of 32-element blocks, so
     // a row starts on a block boundary only when in_d is a multiple of 32. Vision
     // MLP fc2 has in_d = 4304 (not a multiple of 32); handle that case by indexing
-    // blocks from the flat element offset of each row.
-    int nt = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
-    std::vector<std::thread> ws;
-    for (int t = 0; t < nt; ++t) {
-        ws.emplace_back([&, t]() {
-            int o0 = (out_d * t) / nt;
-            int o1 = (out_d * (t + 1)) / nt;
-            for (int o = o0; o < o1; ++o) {
-                const size_t base = static_cast<size_t>(o) * in_d;
-                const int first_blk = static_cast<int>(base / 32);
-                const int last_blk = static_cast<int>((base + in_d - 1) / 32);
-                float bias = b ? b[o] : 0.0f;
-                for (int s = 0; s < seq; ++s) {
-                    const float* xs = x + s * in_d;
-                    float acc = bias;
-                    for (int blk = first_blk; blk <= last_blk; ++blk) {
-                        const size_t bs = static_cast<size_t>(blk) * 32;
-                        const int lo = (bs < base) ? static_cast<int>(base - bs) : 0;
-                        const int hi = (bs + 32 > base + in_d) ? static_cast<int>(base + in_d - bs) : 32;
-                        const BlockQ8_0& wb = W[blk];
-                        const float d = fp16_to_f32(wb.d);
-                        const float* xb = xs + (bs + lo - base);
-                        float bsum = 0.0f;
+    // blocks from the flat element offset of each row. Full blocks use AVX2/FMA.
+    parallel_for_range(out_d, [&](int o0, int o1) {
+        for (int o = o0; o < o1; ++o) {
+            const size_t base = static_cast<size_t>(o) * in_d;
+            const int first_blk = static_cast<int>(base / 32);
+            const int last_blk = static_cast<int>((base + in_d - 1) / 32);
+            float bias = b ? b[o] : 0.0f;
+            for (int s = 0; s < seq; ++s) {
+                const float* xs = x + s * in_d;
+                float acc = bias;
+                for (int blk = first_blk; blk <= last_blk; ++blk) {
+                    const size_t bs = static_cast<size_t>(blk) * 32;
+                    const int lo = (bs < base) ? static_cast<int>(base - bs) : 0;
+                    const int hi = (bs + 32 > base + in_d) ? static_cast<int>(base + in_d - bs) : 32;
+                    const BlockQ8_0& wb = W[blk];
+                    const float d = fp16_to_f32(wb.d);
+                    const float* xb = xs + (bs + lo - base);
+                    float bsum = 0.0f;
+                    if (lo == 0 && hi == 32) {
+#if defined(__AVX2__)
+                        __m256 vacc = _mm256_setzero_ps();
+                        for (int k = 0; k < 32; k += 8) {
+                            __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb.qs + k));
+                            __m256 wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
+                            __m256 xf = _mm256_loadu_ps(xb + k);
+                            vacc = _mm256_fmadd_ps(wf, xf, vacc);
+                        }
+                        __m128 lo4 = _mm256_castps256_ps128(vacc);
+                        __m128 hi4 = _mm256_extractf128_ps(vacc, 1);
+                        __m128 s4 = _mm_add_ps(lo4, hi4);
+                        s4 = _mm_hadd_ps(s4, s4);
+                        s4 = _mm_hadd_ps(s4, s4);
+                        bsum = _mm_cvtss_f32(s4);
+#else
+                        for (int k = 0; k < 32; ++k) bsum += wb.qs[k] * xb[k];
+#endif
+                    } else {
                         for (int k = lo; k < hi; ++k) bsum += wb.qs[k] * xb[k - lo];
-                        acc += d * bsum;
                     }
-                    y[s * out_d + o] = acc;
+                    acc += d * bsum;
                 }
+                y[s * out_d + o] = acc;
             }
-        });
+        }
+    });
+}
+
+static inline float dot_f32(const float* a, const float* b, int n) {
+#if defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    int k = 0;
+    for (; k + 8 <= n; k += 8) {
+        acc = _mm256_fmadd_ps(_mm256_loadu_ps(a + k), _mm256_loadu_ps(b + k), acc);
     }
-    for (auto& w : ws) w.join();
+    __m128 lo = _mm256_castps256_ps128(acc);
+    __m128 hi = _mm256_extractf128_ps(acc, 1);
+    __m128 s = _mm_add_ps(lo, hi);
+    s = _mm_hadd_ps(s, s);
+    s = _mm_hadd_ps(s, s);
+    float sum = _mm_cvtss_f32(s);
+    for (; k < n; ++k) sum += a[k] * b[k];
+    return sum;
+#else
+    float sum = 0.0f;
+    for (int k = 0; k < n; ++k) sum += a[k] * b[k];
+    return sum;
+#endif
 }
 
 void VisionEncoder::layernorm(const float* x, const float* w, const float* b, float* y, int seq, int d, float eps) {
@@ -277,6 +329,13 @@ void VisionEncoder::decode_and_preprocess_image(
 
 bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& out, std::string* err) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
+    for (auto& ce : image_cache_) {
+        if (ce.uri == data_uri) {
+            out = ce.result;
+            ce.stamp = cache_tick_++;
+            return true;
+        }
+    }
     if (!ensure_loaded(err)) return false;
     std::vector<float> patches;
     int gh = 0, gw = 0;
@@ -293,15 +352,17 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
     const float* pe_w = get_f32("model.visual.patch_embed.proj.weight");
     const float* pe_b = get_f32("model.visual.patch_embed.proj.bias");
     std::vector<float> h(static_cast<size_t>(np) * d, 0.0f);
-    for (int p = 0; p < np; ++p) {
-        const float* xp = patches.data() + static_cast<size_t>(p) * 1536;
-        for (int o = 0; o < d; ++o) {
-            const float* wo = pe_w + static_cast<size_t>(o) * 1536;
-            float acc = pe_b[o];
-            for (int k = 0; k < 1536; ++k) acc += wo[k] * xp[k];
-            h[static_cast<size_t>(p) * d + o] = acc;
+    parallel_for_range(np, [&](int p0, int p1) {
+        for (int p = p0; p < p1; ++p) {
+            const float* xp = patches.data() + static_cast<size_t>(p) * 1536;
+            for (int o = 0; o < d; ++o) {
+                const float* wo = pe_w + static_cast<size_t>(o) * 1536;
+                float acc = pe_b[o];
+                for (int k = 0; k < 1536; ++k) acc += wo[k] * xp[k];
+                h[static_cast<size_t>(p) * d + o] = acc;
+            }
         }
-    }
+    });
 
 
     // 2. Bilinearly interpolate 48x48 pos_embed to (gh, gw) in merge-block order
@@ -350,6 +411,17 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
     for (int i = 0; i < sp_dim / 2; ++i) {
         inv_freq[i] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(sp_dim));
     }
+    // RoPE angles do not depend on the layer: precompute cos/sin once per patch.
+    std::vector<float> rope_cos(static_cast<size_t>(np) * sp_dim), rope_sin(static_cast<size_t>(np) * sp_dim);
+    for (int p = 0; p < np; ++p) {
+        for (int i = 0; i < sp_dim; ++i) {
+            int pos = (i < sp_dim / 2) ? pos_y[p] : pos_x[p];
+            int fi = (i < sp_dim / 2) ? i : (i - sp_dim / 2);
+            float ang = static_cast<float>(pos) * inv_freq[fi];
+            rope_cos[static_cast<size_t>(p) * sp_dim + i] = std::cos(ang);
+            rope_sin[static_cast<size_t>(p) * sp_dim + i] = std::sin(ang);
+        }
+    }
 
 
     // 3. Run 27 ViT blocks
@@ -367,11 +439,10 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
             for (int hh = 0; hh < nh; ++hh) {
                 for (int qk = 0; qk < 2; ++qk) {
                     float* v = qkv.data() + (p * 3 + qk) * d + hh * hd;
+                    const float* rc = rope_cos.data() + static_cast<size_t>(p) * sp_dim;
+                    const float* rs = rope_sin.data() + static_cast<size_t>(p) * sp_dim;
                     for (int i = 0; i < hd / 2; ++i) {
-                        int pos = (i < sp_dim / 2) ? pos_y[p] : pos_x[p];
-                        int fi = (i < sp_dim / 2) ? i : (i - sp_dim / 2);
-                        float ang = pos * inv_freq[fi];
-                        float c = std::cos(ang), s = std::sin(ang);
+                        float c = rc[i], s = rs[i];
                         float x0 = v[i], x1 = v[i + hd / 2];
                         v[i] = x0 * c - x1 * s;
                         v[i + hd / 2] = x1 * c + x0 * s;
@@ -389,8 +460,7 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
                 float mx = -1e30f;
                 for (int ki = 0; ki < np; ++ki) {
                     const float* kp = qkv.data() + (ki * 3 + 1) * d + hh * hd;
-                    float dot = 0.0f;
-                    for (int k = 0; k < hd; ++k) dot += qp[k] * kp[k];
+                    float dot = dot_f32(qp, kp, hd);
                     scores[static_cast<size_t>(ki)] = dot * scale;
                     if (scores[static_cast<size_t>(ki)] > mx) mx = scores[static_cast<size_t>(ki)];
                 }
@@ -429,10 +499,16 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
         // MLP with gelu_pytorch_tanh
         layernorm(h.data(), get_f32(pfx + "norm2.weight"), get_f32(pfx + "norm2.bias"), xn.data(), np, d);
         matmul_q8_f32(get_q8(pfx + "mlp.linear_fc1.weight"), xn.data(), get_f32(pfx + "mlp.linear_fc1.bias"), fc1.data(), np, inter, d);
-        for (float& v : fc1) {
-            float inner = 0.7978845608f * (v + 0.044715f * v * v * v);
-            v = 0.5f * v * (1.0f + std::tanh(inner));
-        }
+        parallel_for_range(np, [&](int p0, int p1) {
+            for (int p = p0; p < p1; ++p) {
+                float* v = fc1.data() + static_cast<size_t>(p) * inter;
+                for (int k = 0; k < inter; ++k) {
+                    float x = v[k];
+                    float inner = 0.7978845608f * (x + 0.044715f * x * x * x);
+                    v[k] = 0.5f * x * (1.0f + std::tanh(inner));
+                }
+            }
+        });
         matmul_q8_f32(get_q8(pfx + "mlp.linear_fc2.weight"), fc1.data(), get_f32(pfx + "mlp.linear_fc2.bias"), fc2.data(), np, d, inter);
         for (int i = 0; i < np * d; ++i) h[i] += fc2[i];
     }
@@ -452,8 +528,20 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
     out.embeddings.resize(static_cast<size_t>(nm) * kVisOutHidden);
     matmul_q8_f32(get_q8("model.visual.merger.linear_fc2.weight"), m1.data(), get_f32("model.visual.merger.linear_fc2.bias"), out.embeddings.data(), nm, kVisOutHidden, md);
 
-    // Reclaim host RAM right after encoding!
-    unload();
+    // Keep the weights loaded for the next image (no 488 MB disk read per request).
+    // Store the result in the LRU cache so a chat history that repeats the same
+    // image does not pay for the encoder again.
+    ImageCacheEntry ce;
+    ce.uri = data_uri;
+    ce.result = out;
+    ce.stamp = cache_tick_++;
+    if (image_cache_.size() >= kImageCacheMax) {
+        auto oldest = std::min_element(image_cache_.begin(), image_cache_.end(),
+                                      [](const ImageCacheEntry& a, const ImageCacheEntry& b) { return a.stamp < b.stamp; });
+        *oldest = std::move(ce);
+    } else {
+        image_cache_.push_back(std::move(ce));
+    }
     return true;
 }
 

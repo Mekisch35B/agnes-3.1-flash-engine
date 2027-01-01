@@ -349,6 +349,7 @@ private:
     // Prefix state cache: snapshot of recurrent/KV state after prefill of the last prompt
     std::vector<int> cached_prefix_ids_;
     std::vector<uint8_t> cached_state_;
+    uint64_t cached_image_sig_ = 0; // image embeddings that cached_state_ was built with
     std::vector<int> sys_prefix_ids_;
     std::vector<uint8_t> sys_prefix_state_;
 

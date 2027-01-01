@@ -4,6 +4,7 @@
 #include "pack_format.hpp"
 #include "quant.hpp"
 
+#include <functional>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -29,17 +30,28 @@ public:
     bool is_ready() const { return !path_.empty(); }
 
 private:
+    struct ImageCacheEntry {
+        std::string uri;
+        VisionResult result;
+        uint64_t stamp = 0;
+    };
     mutable std::recursive_mutex mu_;
     std::string path_;
     bool loaded_ = false;
     std::unordered_map<std::string, PackTensorEntry> entries_;
     std::vector<uint8_t> blob_;
+    // Small LRU cache of encoded images. A chat that keeps an image in its history
+    // sends the same image again on every turn; re-encoding it is the biggest delay.
+    std::vector<ImageCacheEntry> image_cache_;
+    uint64_t cache_tick_ = 1;
+    static constexpr size_t kImageCacheMax = 16;
 
     bool ensure_loaded(std::string* err);
     const float* get_f32(const std::string& name) const;
     const BlockQ8_0* get_q8(const std::string& name) const;
     static void matmul_q8_f32(const BlockQ8_0* W, const float* x, const float* b, float* y, int seq, int out_d, int in_d);
     static void layernorm(const float* x, const float* w, const float* b, float* y, int seq, int d, float eps = 1e-6f);
+    static void parallel_for_range(int n, const std::function<void(int, int)>& fn);
     static void decode_and_preprocess_image(const std::string& data_uri, std::vector<float>& patches, int& gh, int& gw, std::string* err);
 };
 

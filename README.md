@@ -1,6 +1,6 @@
 # Agnes-3.1-Flash Bare-Metal Inference Engine
 
-A bare-metal, zero-bloat C++20 + CUDA (SM89 / RTX 4070 Super) inference engine tailored specifically for **`Agnes-AI/Agnes-3.1-Flash`**, serving OpenAI, Anthropic, Responses, and Strata-parity APIs plus an embedded single-file WebUI on `http://127.0.0.1:8080`.
+An ultra efficient bare-metal, zero-bloat C++20 + CUDA (SM89 / RTX 4070 Super) inference engine tailored specifically for **`Agnes-AI/Agnes-3.1-Flash`**, serving OpenAI, Anthropic, Responses, and Strata-parity APIs plus an embedded single-file WebUI on `http://127.0.0.1:8080`.
 
 ## Key Architecture Optimizations
 - **Layer 16–27 Weight Deduplication:** Verified 192/192 tensor pairs across layers 16–27 are byte-for-byte identical; stores **40 unique decoder layers** instead of 48 (saving ~3.4 GiB of MoE experts and granting **3× VRAM cache leverage** for shared slots 16–19) while keeping **48 distinct KV/recurrent states**.

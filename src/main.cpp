@@ -18,6 +18,8 @@ static void on_signal(int) {
 
 int main(int argc, char** argv) {
     agnes::EngineConfig cfg;
+    if (const char* v = std::getenv("AGNES_MODEL_DIR")) cfg.model_dir = v;
+    if (const char* v = std::getenv("AGNES_PACK_DIR")) cfg.pack_dir = v;
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string warm_prefix_file;
@@ -49,7 +51,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-graphs") cfg.use_cuda_graphs = false;
         else if (a == "--warm-prefix-file" && i + 1 < argc) warm_prefix_file = argv[++i];
         else if (a == "--help" || a == "-h") {
-            std::printf("Usage: agnes-server [--model-dir DIR] [--pack-dir DIR] [--host 127.0.0.1] [--port 8080]\n"
+            std::printf("Usage: agnes-server --model-dir DIR --pack-dir DIR [--host 127.0.0.1] [--port 8080]\n"
+                        "                    (or set AGNES_MODEL_DIR and AGNES_PACK_DIR)\n"
                         "                    [--ngram-path FILE] [--max-ctx 8192] [--ngram-cache-mb 512] [--vram-safety-mb 512]\n"
                         "                    [--prefetch 0] [--rebalance 32] [--profile PATH] [--no-mtp]\n"
                         "                    [--cpu-fallback-frac 0] [--no-cpu-fallback]\n"

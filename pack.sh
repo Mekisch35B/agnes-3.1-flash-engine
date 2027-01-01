@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-MODEL_DIR="${MODEL_DIR:-/mnt/Daten/Agnes3.1}"
-PACK_DIR="${PACK_DIR:-/mnt/Daten/Agnes3.1-pack}"
-THREADS="${THREADS:-12}"
+MODEL_DIR="${MODEL_DIR:-$ROOT/models/Agnes3.1}"
+PACK_DIR="${PACK_DIR:-$ROOT/models/Agnes3.1-pack}"
+THREADS="${THREADS:-$(nproc 2>/dev/null || echo 8)}"
+
+if [[ ! -d "$MODEL_DIR" ]]; then
+  echo "ERROR: model directory not found: $MODEL_DIR" >&2
+  echo "Put the Agnes-3.1-Flash files there, or set MODEL_DIR=/path/to/model." >&2
+  exit 1
+fi
 
 if [[ ! -x "$ROOT/build/agnes-pack" ]]; then
   mkdir -p "$ROOT/build"

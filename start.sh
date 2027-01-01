@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-MODEL_DIR="${MODEL_DIR:-/mnt/Daten/Agnes3.1}"
-PACK_DIR="${PACK_DIR:-/mnt/Daten/Agnes3.1-pack}"
+MODEL_DIR="${MODEL_DIR:-$ROOT/models/Agnes3.1}"
+PACK_DIR="${PACK_DIR:-$ROOT/models/Agnes3.1-pack}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 PROFILE="${PROFILE:-$ROOT/profiles/expert_profile.json}"
@@ -19,6 +19,18 @@ done
 
 if [ ! -x "$SERVER_BIN" ]; then
   echo "ERROR: $SERVER_BIN not found or not executable. Run ./build.sh first." >&2
+  exit 1
+fi
+
+if [ ! -d "$MODEL_DIR" ]; then
+  echo "ERROR: model directory not found: $MODEL_DIR" >&2
+  echo "Put the Agnes-3.1-Flash files there, or set MODEL_DIR=/path/to/model." >&2
+  exit 1
+fi
+
+if [ ! -d "$PACK_DIR" ]; then
+  echo "ERROR: pack directory not found: $PACK_DIR" >&2
+  echo "Run ./pack.sh first, or set PACK_DIR=/path/to/pack." >&2
   exit 1
 fi
 

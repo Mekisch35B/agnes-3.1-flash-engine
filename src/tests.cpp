@@ -91,9 +91,14 @@ static void test_residency_and_mtp() {
 }
 
 static void test_tokenizer_and_encoder() {
+    const char* model_env = std::getenv("AGNES_MODEL_DIR");
+    if (!model_env || !*model_env) {
+        std::printf("[SKIP] Tokenizer test (set AGNES_MODEL_DIR to a model directory to run it)\n");
+        return;
+    }
     AgnesTokenizer tok;
     std::string err;
-    if (!tok.load("/mnt/Daten/Agnes3.1", &err)) {
+    if (!tok.load(model_env, &err)) {
         std::printf("[SKIP] Tokenizer test (%s)\n", err.c_str());
         return;
     }

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fcntl.h>
 #include <numeric>
 #include <sys/mman.h>
@@ -775,8 +776,26 @@ bool AgnesEngine::init_expert_tiers(std::string* err) {
     return true;
 }
 
+static bool check_dir(const std::string& path, const char* what, std::string* err) {
+    if (path.empty()) {
+        if (err) *err = std::string(what) + " directory is not set. Use --" +
+            (std::string(what) == "model" ? "model-dir" : "pack-dir") +
+            " or the AGNES_" + (std::string(what) == "model" ? "MODEL" : "PACK") +
+            "_DIR environment variable (see README.md).";
+        return false;
+    }
+    std::error_code ec;
+    if (!std::filesystem::is_directory(path, ec)) {
+        if (err) *err = std::string(what) + " directory does not exist: " + path;
+        return false;
+    }
+    return true;
+}
+
 bool AgnesEngine::load(const EngineConfig& cfg, std::string* err) {
     cfg_ = cfg;
+    if (!check_dir(cfg_.model_dir, "model", err)) return false;
+    if (!check_dir(cfg_.pack_dir, "pack", err)) return false;
     std::printf("=== Initializing Agnes-3.1-Flash Bare-Metal Engine ===\n");
 
     cudaDeviceProp prop{};

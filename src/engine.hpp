@@ -22,8 +22,8 @@
 namespace agnes {
 
 struct EngineConfig {
-    std::string model_dir = "/mnt/Daten/Agnes3.1";
-    std::string pack_dir = "/mnt/Daten/Agnes3.1-pack";
+    std::string model_dir; // set with --model-dir or AGNES_MODEL_DIR
+    std::string pack_dir;  // set with --pack-dir or AGNES_PACK_DIR
     std::string ngram_path; // empty -> pack_dir/ngram.bin
     std::string profile_path = "profiles/expert_profile.json";
     int max_ctx = 8192;

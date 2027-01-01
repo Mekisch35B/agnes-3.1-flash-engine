@@ -367,8 +367,8 @@ static void pack_ngram(const SafetensorsIndex& idx, const std::string& out_path,
 }
 
 int main(int argc, char** argv) {
-    std::string model_dir = "/mnt/Daten/Agnes3.1";
-    std::string out_dir = "/mnt/Daten/Agnes3.1-pack";
+    std::string model_dir = std::getenv("AGNES_MODEL_DIR") ? std::getenv("AGNES_MODEL_DIR") : "";
+    std::string out_dir = std::getenv("AGNES_PACK_DIR") ? std::getenv("AGNES_PACK_DIR") : "";
     int nthreads = std::max(1, std::min(16, static_cast<int>(std::thread::hardware_concurrency())));
     bool force = false;
     bool skip_ngram = false;
@@ -384,8 +384,22 @@ int main(int argc, char** argv) {
         else if (a == "--skip-ngram") skip_ngram = true;
         else if (a == "--skip-experts") skip_experts = true;
         else if (a == "--only-ngram") only_ngram = true;
+        else if (a == "--help" || a == "-h") {
+            std::printf("Usage: agnes-pack --model-dir DIR --out-dir DIR [--threads N] [--force]\n"
+                        "                  [--skip-ngram] [--skip-experts] [--only-ngram]\n"
+                        "       (or set AGNES_MODEL_DIR and AGNES_PACK_DIR)\n");
+            return 0;
+        }
     }
 
+    if (model_dir.empty() || out_dir.empty()) {
+        std::fprintf(stderr, "ERROR: --model-dir and --out-dir are required (or set AGNES_MODEL_DIR and AGNES_PACK_DIR).\n");
+        return 2;
+    }
+    if (!fs::is_directory(model_dir)) {
+        std::fprintf(stderr, "ERROR: model directory does not exist: %s\n", model_dir.c_str());
+        return 2;
+    }
     fs::create_directories(out_dir);
     std::printf("=== Agnes-3.1-Flash Offline Packer ===\n");
     std::printf("  Source : %s\n", model_dir.c_str());

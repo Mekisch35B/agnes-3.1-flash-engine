@@ -1,6 +1,85 @@
 # Agnes-3.1-Flash Bare-Metal Inference Engine
 
-An ultra efficient bare-metal, zero-bloat C++20 + CUDA (SM89 / RTX 4070 Super) inference engine tailored specifically for **`Agnes-AI/Agnes-3.1-Flash`**, serving OpenAI, Anthropic, Responses, and Strata-parity APIs plus an embedded single-file WebUI on `http://127.0.0.1:8080`.
+An ultra efficient bare-metal, zero-bloat C++20 + CUDA inference engine tailored specifically for **`Agnes-AI/Agnes-3.1-Flash`**, serving OpenAI, Anthropic, Responses, and Strata-parity APIs plus an embedded single-file WebUI on `http://127.0.0.1:8080`.
+
+## Requirements
+
+- Linux (x86-64) with an NVIDIA GPU and a working CUDA driver.
+- CUDA Toolkit 11.8 or newer (tested with CMake, GCC 13, and an RTX 4070 Super / SM 89).
+- CMake 3.18 or newer, a C++20 compiler, and `nvidia-smi`.
+- The `Agnes-3.1-Flash` model files (safetensors plus `tiktoken.model`), unpacked into one folder.
+- Optional: `python3` with Pillow, only for image input.
+
+The engine is tuned for the RTX 4070 Super (SM 89). It also builds for other CUDA GPUs (see [Portable build](#portable-build)). Expect different speed and memory behavior on other cards.
+
+## Model files
+
+Download the model from Hugging Face: `Agnes-AI/Agnes-3.1-Flash`. Put all of its files in one folder. By default the scripts look in `models/Agnes3.1` inside this repo. The folder `models/` is ignored by git.
+
+The engine needs about the same disk space as the original model for the packed files. It does not copy the model weights, so keep the original folder.
+
+## Build, Pack & Run
+
+```bash
+# 1. Build packer, engine, server, and unit tests
+./build.sh
+
+# 2. Pack models/Agnes3.1 -> models/Agnes3.1-pack
+./pack.sh
+
+# 3. Run unit tests (the tokenizer test runs only if AGNES_MODEL_DIR is set)
+./build/agnes-tests
+
+# 4. Start server + WebUI on http://127.0.0.1:8080
+./start.sh
+```
+
+If your model is in a different place, set the paths:
+
+```bash
+MODEL_DIR=/data/models/Agnes3.1 PACK_DIR=/data/models/Agnes3.1-pack ./pack.sh
+MODEL_DIR=/data/models/Agnes3.1 PACK_DIR=/data/models/Agnes3.1-pack ./start.sh
+```
+
+You can also run the binaries directly:
+
+```bash
+./build/agnes-server --model-dir /path/to/model --pack-dir /path/to/pack
+```
+
+### Configuration
+
+All settings are optional. Use a command-line flag or an environment variable.
+
+| Setting | Flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| Model folder | `--model-dir` | `AGNES_MODEL_DIR` | `models/Agnes3.1` (scripts only) |
+| Pack folder | `--pack-dir` | `AGNES_PACK_DIR` | `models/Agnes3.1-pack` (scripts only) |
+| Listen address | `--host` | `HOST` (scripts) | `127.0.0.1` |
+| Port | `--port` | `PORT` (scripts) | `8080` |
+| Max context | `--max-ctx` | — | `8192` |
+| N-gram cache (MB) | `--ngram-cache-mb` | `NGRAM_CACHE_MB` (scripts) | `512` |
+| Expert profile | `--profile` | `PROFILE` (scripts) | `profiles/expert_profile.json` |
+| Disable MTP | `--no-mtp` | — | MTP on |
+| Disable CPU fallback | `--no-cpu-fallback` | — | CPU fallback on |
+
+Run `./build/agnes-server --help` for the full flag list.
+
+### Portable build
+
+By default, CMake builds for the GPU and CPU in the current machine (CMake 3.24+ uses `native`). To build a binary that runs on other GPUs, set the CUDA architectures yourself. For example, for RTX 3000 and RTX 4000 cards:
+
+```bash
+./build.sh   # first run to create the build folder
+cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES="86;89" -DAGNES_NATIVE=OFF
+cmake --build build -j"$(nproc)"
+```
+
+`AGNES_NATIVE=OFF` removes `-march=native`, so the CPU code is also portable. See the [CUDA GPU list](https://developer.nvidia.com/cuda-gpus) for your compute capability. A binary that includes a PTX fallback (for example `89-virtual`) also runs on newer GPUs, with a slower first start.
+
+### What was verified
+
+`AUDIT.md` lists the bugs that were found and fixed. It also records the manual quality checks, such as `17*23` -> `391` and correct tool-call output. Those checks were done on the author's machine with the model files above. They are not part of an automated test suite. Speed and quality numbers depend on your GPU, disk, and model build.
 
 ## Key Architecture Optimizations
 - **Layer 16–27 Weight Deduplication:** Verified 192/192 tensor pairs across layers 16–27 are byte-for-byte identical; stores **40 unique decoder layers** instead of 48 (saving ~3.4 GiB of MoE experts and granting **3× VRAM cache leverage** for shared slots 16–19) while keeping **48 distinct KV/recurrent states**.
@@ -8,7 +87,7 @@ An ultra efficient bare-metal, zero-bloat C++20 + CUDA (SM89 / RTX 4070 Super) i
   - Sensitive weights (norms, routers, gates, hyper-connection injection, conv1d, A_log, dt_bias): **FP32**
   - Always-on dense matrices (DeltaNet, Sparse QSA, Shared Experts, HC mix, PLE projections, `lm_head`, `embed_tokens`, ViT): **Q8_0** (8.5 bpw)
   - MoE experts (40 unique + 1 MTP layer × 256 experts): **Q4_G32** (4.5 bpw, MSE-calibrated 5-point scale search per 32-weight block)
-  - 20.48B-param n-gram table (layer 2 PLE, 128 shards): **Q4_NG** (66 bytes/row → ~9.84 GiB on SSD with bounded RAM LRU cache)
+  - 20.48B-param n-gram table (layer 2 PLE, 128 shards): **Q4_NG** (66 bytes/row → ~9.84 GiB on SSD with bounded RAM LRU cache). This was later changed to Q8_NG (130 bytes/row); see `AUDIT.md` item 19.
 - **3:1 Hybrid Attention & 2,048-Token QSA Indexer:** Constant-size FP32 DeltaNet recurrent state (~72 MB total across 36 layers) + FP16 KV cache with compressed 4:1 mean-pooled ReLU indexer budget.
 - **4-Stream Hyper-Connections & PLE:** Exact grouped RMSNorm `(1 + w)`, low-rank SiLU/sigmoid stream mixing, signed-sqrt PLE gating, and dilated causal conv1d.
 - **Live Expert Frequency Telemetry & Self-Tuning Residency Controller:**
@@ -19,21 +98,6 @@ An ultra efficient bare-metal, zero-bloat C++20 + CUDA (SM89 / RTX 4070 Super) i
   - Persists learned expert frequency profiles under `./profiles/expert_profile.json` for instant warm start.
 - **On-Demand 27-Layer Vision Encoder:** Loaded only when images arrive so pure text decode keeps full VRAM budget for MoE experts.
 
-## Build, Pack & Run
-```bash
-# 1. Build packer, engine, server, and unit tests
-./build.sh
-
-# 2. Pack /mnt/Daten/Agnes3.1 -> /mnt/Daten/Agnes3.1-pack
-./pack.sh
-
-# 3. Run unit tests
-./build/agnes-tests
-
-# 4. Start server + WebUI on http://127.0.0.1:8080
-./start.sh
-```
-
 ## Endpoints (`127.0.0.1:8080`)
 - **WebUI:** `GET /`
 - **OpenAI:** `GET /v1/models`, `POST /v1/chat/completions`, `POST /v1/completions`
@@ -41,3 +105,7 @@ An ultra efficient bare-metal, zero-bloat C++20 + CUDA (SM89 / RTX 4070 Super) i
 - **Responses:** `POST /v1/responses`
 - **Strata-parity ops:** `GET /health`, `/healthz`, `/ready`, `/readyz`, `/api/info`, `/v1/status`, `/metrics`, `/api/telemetry`, `/api/telemetry/stream`
 - **Controls:** `POST /api/control/mtp`, `GET /api/profile`, `POST /api/profile/save`, `POST /api/profile/reset`
+
+## License
+
+This project is licensed under the Apache License 2.0. See [LICENSE](LICENSE). You may use, change, and share it, including for commercial use, if you keep the license and copyright notices and state your changes.

@@ -13,12 +13,20 @@ struct EncodeSegment {
     std::string tag;
 };
 
+// One part of a message content array, kept in the original order.
+struct ChatContentPart {
+    bool is_image = false;
+    std::string text;
+    int image_index = -1; // index into ChatMessage::image_data_uris
+};
+
 struct ChatMessage {
     std::string role; // system, developer, user, assistant, tool
     std::string content;
     std::string reasoning_content;
     std::vector<JsonValue> tool_calls;
     std::vector<std::string> image_data_uris; // base64 / data URI images extracted from multimodal content
+    std::vector<ChatContentPart> parts; // ordered content parts (text/image); empty -> legacy layout
 };
 
 struct ParsedToolCall {

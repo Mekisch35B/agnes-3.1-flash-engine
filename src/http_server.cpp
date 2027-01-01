@@ -138,28 +138,44 @@ void HttpServer::send_sse_event(int fd, const std::string& event, const std::str
     send_raw(fd, chunk.data(), chunk.size());
 }
 
-// Helper: extract text & base64 image URIs from OpenAI or Anthropic content field
-static void parse_content_field(const JsonValue& c, std::string& out_text, std::vector<std::string>& out_imgs) {
-    if (c.is_str()) { out_text += c.str_val; return; }
+// Helper: append text/image content parts from OpenAI or Anthropic content, keeping order.
+static void parse_content_into(const JsonValue& c, ChatMessage& cm) {
+    if (c.is_str()) {
+        cm.content += c.str_val;
+        if (!c.str_val.empty()) cm.parts.push_back({false, c.str_val, -1});
+        return;
+    }
     if (!c.is_arr()) return;
     for (const auto& part : c.arr_val) {
         std::string tp = part.at("type").get_str();
         if (tp == "text" || tp == "input_text") {
-            out_text += part.at("text").get_str();
+            std::string t = part.at("text").get_str();
+            cm.content += t;
+            if (!t.empty()) cm.parts.push_back({false, t, -1});
         } else if (tp == "image_url" || tp == "input_image") {
             const auto& iu = part.at("image_url");
-            if (iu.is_str()) out_imgs.push_back(iu.str_val);
-            else if (iu.is_obj()) out_imgs.push_back(iu.at("url").get_str());
+            std::string uri = iu.is_str() ? iu.str_val : (iu.is_obj() ? iu.at("url").get_str() : "");
+            if (!uri.empty()) {
+                cm.parts.push_back({true, "", static_cast<int>(cm.image_data_uris.size())});
+                cm.image_data_uris.push_back(uri);
+            }
         } else if (tp == "image") {
             const auto& src = part.at("source");
             if (src.is_obj() && src.at("type").get_str() == "base64") {
-                out_imgs.push_back("data:" + src.at("media_type").get_str("image/png") + ";base64," + src.at("data").get_str());
+                cm.parts.push_back({true, "", static_cast<int>(cm.image_data_uris.size())});
+                cm.image_data_uris.push_back("data:" + src.at("media_type").get_str("image/png") + ";base64," + src.at("data").get_str());
             }
         } else if (tp == "tool_result") {
-            const auto& rc = part.at("content");
-            parse_content_field(rc, out_text, out_imgs);
+            parse_content_into(part.at("content"), cm);
         }
     }
+}
+
+// Text-only extraction for system prompts (images there are not supported).
+static std::string parse_system_text(const JsonValue& c) {
+    ChatMessage tmp;
+    parse_content_into(c, tmp);
+    return tmp.content;
 }
 
 // Parse one Anthropic message, preserving thinking blocks and tool_use calls.
@@ -167,7 +183,7 @@ static void parse_anthropic_message(const JsonValue& m, ChatMessage& cm) {
     cm.role = m.at("role").get_str("user");
     const auto& c = m.at("content");
     if (!c.is_arr()) {
-        parse_content_field(c, cm.content, cm.image_data_uris);
+        parse_content_into(c, cm);
         return;
     }
     JsonValue rest = JsonValue::make_arr();
@@ -189,7 +205,7 @@ static void parse_anthropic_message(const JsonValue& m, ChatMessage& cm) {
         }
         rest.arr_val.push_back(part);
     }
-    if (!rest.arr_val.empty()) parse_content_field(rest, cm.content, cm.image_data_uris);
+    if (!rest.arr_val.empty()) parse_content_into(rest, cm);
 }
 
 static std::vector<ChatMessage> parse_openai_messages(const JsonValue& arr) {
@@ -199,7 +215,7 @@ static std::vector<ChatMessage> parse_openai_messages(const JsonValue& arr) {
         ChatMessage cm;
         cm.role = m.at("role").get_str("user");
         cm.reasoning_content = m.at("reasoning_content").get_str(m.at("reasoning").get_str());
-        parse_content_field(m.at("content"), cm.content, cm.image_data_uris);
+        parse_content_into(m.at("content"), cm);
         if (m.has("tool_calls") && m.at("tool_calls").is_arr()) {
             cm.tool_calls = m.at("tool_calls").arr_val;
         }
@@ -208,31 +224,71 @@ static std::vector<ChatMessage> parse_openai_messages(const JsonValue& arr) {
     return msgs;
 }
 
-static void attach_images_to_params(
+static bool attach_images_to_params(
     AgnesEngine& engine,
     std::vector<ChatMessage>& msgs,
     GenerateParams& params,
-    std::vector<int>& img_token_counts) {
+    std::vector<int>& img_token_counts,
+    std::vector<std::pair<int, int>>& img_merged_grids,
+    std::string* err) {
     for (const auto& m : msgs) {
         for (const auto& uri : m.image_data_uris) {
             VisionResult vr;
             std::string verr;
-            if (engine.vision().encode_data_uri(uri, vr, &verr)) {
-                img_token_counts.push_back(vr.num_merged_tokens);
-                params.extra_image_embeds.insert(params.extra_image_embeds.end(),
-                                                 vr.embeddings.begin(), vr.embeddings.end());
-            } else {
-                img_token_counts.push_back(1);
-                params.extra_image_embeds.insert(params.extra_image_embeds.end(), kHiddenSize, 0.0f);
+            if (!engine.vision().encode_data_uri(uri, vr, &verr)) {
+                if (err) *err = "image input failed: " + verr;
+                return false;
             }
+            img_token_counts.push_back(vr.num_merged_tokens);
+            img_merged_grids.push_back({vr.grid_h / 2, vr.grid_w / 2});
+            params.extra_image_embeds.insert(params.extra_image_embeds.end(),
+                                             vr.embeddings.begin(), vr.embeddings.end());
         }
     }
+    return true;
 }
 
-static void map_image_positions(const std::vector<int>& prompt_ids, GenerateParams& params) {
+// Map every image-pad token in the prompt to its embedding and build the 3D
+// M-RoPE positions. Text tokens use (p, p, p) and advance p by one. Each image
+// block of HxW merged tokens uses (p, p + row, p + col) and advances p by
+// max(H, W), matching AgnesMoeModel.get_rope_index.
+static void map_image_positions(const std::vector<int>& prompt_ids, GenerateParams& params,
+                                const std::vector<std::pair<int, int>>& img_merged_grids) {
     if (params.extra_image_embeds.empty()) return;
+    std::vector<int> pad_pos;
     for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (prompt_ids[i] == kTokImagePad) params.image_token_positions.push_back(static_cast<int>(i));
+        if (prompt_ids[i] == kTokImagePad) pad_pos.push_back(static_cast<int>(i));
+    }
+    params.image_token_positions = pad_pos;
+    params.mrope_positions.assign(prompt_ids.size(), std::array<int, 3>{0, 0, 0});
+
+    int cur = 0;
+    size_t pad_idx = 0, img_idx = 0;
+    for (size_t i = 0; i < prompt_ids.size();) {
+        if (pad_idx < pad_pos.size() && static_cast<int>(i) == pad_pos[pad_idx]) {
+            int gh = 1, gw = 1;
+            if (img_idx < img_merged_grids.size()) {
+                gh = std::max(1, img_merged_grids[img_idx].first);
+                gw = std::max(1, img_merged_grids[img_idx].second);
+            }
+            int avail = 0;
+            while (i + static_cast<size_t>(avail) < prompt_ids.size() && avail < gh * gw &&
+                   prompt_ids[i + static_cast<size_t>(avail)] == kTokImagePad) {
+                ++avail;
+            }
+            if (avail == 0) { params.mrope_positions[i] = {cur, cur, cur}; ++cur; ++i; continue; }
+            for (int j = 0; j < avail; ++j) {
+                params.mrope_positions[i + static_cast<size_t>(j)] = {cur, cur + j / gw, cur + j % gw};
+            }
+            cur += std::max(gh, gw);
+            pad_idx += static_cast<size_t>(avail);
+            img_idx++;
+            i += static_cast<size_t>(avail);
+            continue;
+        }
+        params.mrope_positions[i] = {cur, cur, cur};
+        ++cur;
+        ++i;
     }
 }
 
@@ -278,10 +334,15 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
     parse_sampling_penalties(req, gp);
 
     std::vector<int> img_counts;
-    attach_images_to_params(engine_, msgs, gp, img_counts);
+    std::vector<std::pair<int, int>> img_grids;
+    std::string img_err;
+    if (!attach_images_to_params(engine_, msgs, gp, img_counts, img_grids, &img_err)) {
+        send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        return;
+    }
     auto prompt_ids = AgnesMoeChatEncoder::render_tokens(
         engine_.tokenizer(), msgs, tools, true, eff, true, img_counts);
-    map_image_positions(prompt_ids, gp);
+    map_image_positions(prompt_ids, gp, img_grids);
 
     std::string cid = "chatcmpl-" + std::to_string(now_us());
     int64_t created = static_cast<int64_t>(std::time(nullptr));
@@ -533,8 +594,7 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     std::vector<ChatMessage> msgs;
     if (req.has("system")) {
         ChatMessage sm; sm.role = "system";
-        std::vector<std::string> dummy;
-        parse_content_field(req.at("system"), sm.content, dummy);
+        sm.content = parse_system_text(req.at("system"));
         if (!sm.content.empty()) msgs.push_back(std::move(sm));
     }
     if (req.at("messages").is_arr()) {
@@ -553,10 +613,15 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     parse_sampling_penalties(req, gp);
     std::vector<int> img_counts;
-    attach_images_to_params(engine_, msgs, gp, img_counts);
+    std::vector<std::pair<int, int>> img_grids;
+    std::string img_err;
+    if (!attach_images_to_params(engine_, msgs, gp, img_counts, img_grids, &img_err)) {
+        send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        return;
+    }
     auto prompt_ids = AgnesMoeChatEncoder::render_tokens(
         engine_.tokenizer(), msgs, req.at("tools"), true, eff, true, img_counts);
-    map_image_positions(prompt_ids, gp);
+    map_image_positions(prompt_ids, gp, img_grids);
 
     std::string mid = "msg_" + std::to_string(now_us());
 
@@ -764,8 +829,7 @@ void HttpServer::handle_anthropic_count_tokens(int fd, const JsonValue& req) {
     std::vector<ChatMessage> msgs;
     if (req.has("system")) {
         ChatMessage sm; sm.role = "system";
-        std::vector<std::string> dummy;
-        parse_content_field(req.at("system"), sm.content, dummy);
+        sm.content = parse_system_text(req.at("system"));
         if (!sm.content.empty()) msgs.push_back(std::move(sm));
     }
     if (req.at("messages").is_arr()) {
@@ -799,7 +863,7 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
     } else if (inp.is_arr()) {
         for (const auto& item : inp.arr_val) {
             ChatMessage cm; cm.role = item.at("role").get_str("user");
-            parse_content_field(item.at("content"), cm.content, cm.image_data_uris);
+            parse_content_into(item.at("content"), cm);
             msgs.push_back(std::move(cm));
         }
     }
@@ -811,10 +875,15 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
     bool stream = req.at("stream").get_bool(false);
 
     std::vector<int> img_counts;
-    attach_images_to_params(engine_, msgs, gp, img_counts);
+    std::vector<std::pair<int, int>> img_grids;
+    std::string img_err;
+    if (!attach_images_to_params(engine_, msgs, gp, img_counts, img_grids, &img_err)) {
+        send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        return;
+    }
     auto prompt_ids = AgnesMoeChatEncoder::render_tokens(
         engine_.tokenizer(), msgs, req.at("tools"), true, eff, true, img_counts);
-    map_image_positions(prompt_ids, gp);
+    map_image_positions(prompt_ids, gp, img_grids);
     std::string rid = "resp_" + std::to_string(now_us());
 
     if (stream) {

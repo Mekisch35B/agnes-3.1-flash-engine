@@ -185,7 +185,7 @@ std::vector<EncodeSegment> AgnesMoeChatEncoder::encode(
             segs.push_back({"<|im_end|>\n", true, "sys/role"});
         } else if (m.role == "user") {
             segs.push_back({"<|im_start|>user\n", true, "user/role"});
-            for (size_t k = 0; k < m.image_data_uris.size(); ++k) {
+            auto add_image = [&]() {
                 int npad = (img_cursor < image_token_counts.size()) ? image_token_counts[img_cursor++] : 64;
                 segs.push_back({"<|vision_start|>", true, "user/vis"});
                 std::string pads;
@@ -193,8 +193,18 @@ std::vector<EncodeSegment> AgnesMoeChatEncoder::encode(
                 for (int p = 0; p < npad; ++p) pads += "<|image_pad|>";
                 segs.push_back({pads, true, "user/img"});
                 segs.push_back({"<|vision_end|>", true, "user/vis"});
+            };
+            if (!m.parts.empty()) {
+                // Keep the client's content order (text before image, image before
+                // text, or mixed), matching the reference chat encoder.
+                for (const auto& part : m.parts) {
+                    if (part.is_image) add_image();
+                    else if (!part.text.empty()) segs.push_back({part.text, false, "user/content"});
+                }
+            } else {
+                for (size_t k = 0; k < m.image_data_uris.size(); ++k) add_image();
+                if (!m.content.empty()) segs.push_back({m.content, false, "user/content"});
             }
-            if (!m.content.empty()) segs.push_back({m.content, false, "user/content"});
             segs.push_back({"<|im_end|>\n", true, "user/role"});
         } else if (m.role == "tool") {
             segs.push_back({"<|im_start|>tool\n", true, "tool/role"});

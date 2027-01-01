@@ -1816,6 +1816,17 @@ GenerateStats AgnesEngine::generate(
     int prev2 = (n_prompt >= 2) ? prompt_ids[n_prompt - 2] : kTokEndOfText;
     int prev1 = prompt_ids[n_prompt - 1];
     int seq_pos = n_prompt;
+    // First decode position in M-RoPE: one past the largest prompt coordinate
+    // (text-only prompts give n_prompt; image prompts advance by the image grid).
+    int decode_pos_base = n_prompt;
+    if (!params.mrope_positions.empty()) {
+        int mx = -1;
+        size_t lim = std::min<size_t>(params.mrope_positions.size(), static_cast<size_t>(n_prompt));
+        for (size_t i = 0; i < lim; ++i) {
+            for (int d = 0; d < 3; ++d) mx = std::max(mx, params.mrope_positions[i][d]);
+        }
+        decode_pos_base = std::max(n_prompt, mx + 1);
+    }
     int max_new = std::min(params.max_new_tokens, cfg_.max_ctx - n_prompt - 1);
     int pending_draft = -1;
     uint64_t t_first = 0;
@@ -1885,7 +1896,8 @@ GenerateStats AgnesEngine::generate(
         }
 
         uint64_t tf0 = now_us();
-        forward_token(prev2, prev1, next_tok, seq_pos, seq_pos, seq_pos, seq_pos, nullptr, true);
+        int dec_pos = decode_pos_base + step;
+        forward_token(prev2, prev1, next_tok, seq_pos, dec_pos, dec_pos, dec_pos, nullptr, true);
         if (trace_) trace_ms_[7] += static_cast<double>(now_us() - tf0) * 1e-3;
         prev2 = prev1;
         prev1 = next_tok;

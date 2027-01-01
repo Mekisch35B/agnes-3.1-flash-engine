@@ -8,9 +8,12 @@
 #include <cstring>
 #include <cerrno>
 #include <fcntl.h>
+#include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace agnes {
 
@@ -75,7 +78,10 @@ const BlockQ8_0* VisionEncoder::get_q8(const std::string& name) const {
 }
 
 void VisionEncoder::matmul_q8_f32(const BlockQ8_0* W, const float* x, const float* b, float* y, int seq, int out_d, int in_d) {
-    int nb = in_d / 32;
+    // The packer quantizes each tensor as one flat stream of 32-element blocks, so
+    // a row starts on a block boundary only when in_d is a multiple of 32. Vision
+    // MLP fc2 has in_d = 4304 (not a multiple of 32); handle that case by indexing
+    // blocks from the flat element offset of each row.
     int nt = std::max(1, std::min(8, static_cast<int>(std::thread::hardware_concurrency())));
     std::vector<std::thread> ws;
     for (int t = 0; t < nt; ++t) {
@@ -83,16 +89,22 @@ void VisionEncoder::matmul_q8_f32(const BlockQ8_0* W, const float* x, const floa
             int o0 = (out_d * t) / nt;
             int o1 = (out_d * (t + 1)) / nt;
             for (int o = o0; o < o1; ++o) {
-                const BlockQ8_0* wr = W + static_cast<size_t>(o) * nb;
+                const size_t base = static_cast<size_t>(o) * in_d;
+                const int first_blk = static_cast<int>(base / 32);
+                const int last_blk = static_cast<int>((base + in_d - 1) / 32);
                 float bias = b ? b[o] : 0.0f;
                 for (int s = 0; s < seq; ++s) {
                     const float* xs = x + s * in_d;
                     float acc = bias;
-                    for (int blk = 0; blk < nb; ++blk) {
-                        float d = fp16_to_f32(wr[blk].d);
+                    for (int blk = first_blk; blk <= last_blk; ++blk) {
+                        const size_t bs = static_cast<size_t>(blk) * 32;
+                        const int lo = (bs < base) ? static_cast<int>(base - bs) : 0;
+                        const int hi = (bs + 32 > base + in_d) ? static_cast<int>(base + in_d - bs) : 32;
+                        const BlockQ8_0& wb = W[blk];
+                        const float d = fp16_to_f32(wb.d);
+                        const float* xb = xs + (bs + lo - base);
                         float bsum = 0.0f;
-                        const float* xb = xs + blk * 32;
-                        for (int k = 0; k < 32; ++k) bsum += wr[blk].qs[k] * xb[k];
+                        for (int k = lo; k < hi; ++k) bsum += wb.qs[k] * xb[k - lo];
                         acc += d * bsum;
                     }
                     y[s * out_d + o] = acc;
@@ -121,17 +133,30 @@ void VisionEncoder::layernorm(const float* x, const float* w, const float* b, fl
 // no temp files: the base64 image goes to stdin and the raw RGB result comes back
 // on stdout as [int32 gh][int32 gw][RGB bytes].
 static bool run_python_decode(const std::string& b64, std::vector<uint8_t>& out, std::string* err) {
+    // Match the model preprocessor: factor = patch_size * merge_size = 16 * 2 = 32.
+    // min_pixels follows preprocessor_config.json (65536). max_pixels is capped
+    // below the model limit so the CPU vision pass stays fast enough to use.
     static const char* kScript =
-        "import base64, io, struct, sys\n"
+        "import base64, io, math, struct, sys\n"
         "from PIL import Image\n"
         "raw = base64.b64decode(sys.stdin.buffer.read())\n"
         "im = Image.open(io.BytesIO(raw)).convert('RGB')\n"
         "w, h = im.size\n"
-        "sc = min(1.0, 384.0 / max(w, h))\n"
-        "nw = max(32, int(round(w * sc / 32.0)) * 32)\n"
-        "nh = max(32, int(round(h * sc / 32.0)) * 32)\n"
-        "im = im.resize((nw, nh), Image.BICUBIC)\n"
-        "sys.stdout.buffer.write(struct.pack('<ii', nh // 16, nw // 16))\n"
+        "factor = 32\n"
+        "min_p = 65536\n"
+        "max_p = 147456\n"
+        "hb = max(factor, int(round(h / factor)) * factor)\n"
+        "wb = max(factor, int(round(w / factor)) * factor)\n"
+        "if hb * wb > max_p:\n"
+        "    beta = math.sqrt((h * w) / max_p)\n"
+        "    hb = max(factor, int(math.floor(h / beta / factor)) * factor)\n"
+        "    wb = max(factor, int(math.floor(w / beta / factor)) * factor)\n"
+        "elif hb * wb < min_p:\n"
+        "    beta = math.sqrt(min_p / (h * w))\n"
+        "    hb = max(factor, int(math.ceil(h * beta / factor)) * factor)\n"
+        "    wb = max(factor, int(math.ceil(w * beta / factor)) * factor)\n"
+        "im = im.resize((wb, hb), Image.BICUBIC)\n"
+        "sys.stdout.buffer.write(struct.pack('<ii', hb // 16, wb // 16))\n"
         "sys.stdout.buffer.write(im.tobytes())\n";
     int in_p[2] = {-1, -1};
     int out_p[2] = {-1, -1};
@@ -141,18 +166,30 @@ static bool run_python_decode(const std::string& b64, std::vector<uint8_t>& out,
         if (err) *err = "pipe() failed";
         return false;
     }
-    pid_t pid = ::fork();
-    if (pid < 0) {
+    // Use posix_spawn (vfork on glibc) instead of fork(). The engine pins a large
+    // host expert cache (~17 GiB); fork() copies its page tables/pages and can
+    // push the machine into OOM, while posix_spawn does not duplicate the VM.
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, in_p[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, out_p[1], STDOUT_FILENO);
+    posix_spawn_file_actions_addclose(&fa, in_p[0]);
+    posix_spawn_file_actions_addclose(&fa, in_p[1]);
+    posix_spawn_file_actions_addclose(&fa, out_p[0]);
+    posix_spawn_file_actions_addclose(&fa, out_p[1]);
+    char* argv[] = {
+        const_cast<char*>("python3"),
+        const_cast<char*>("-c"),
+        const_cast<char*>(kScript),
+        static_cast<char*>(nullptr),
+    };
+    pid_t pid = 0;
+    int spawn_rc = ::posix_spawnp(&pid, "python3", &fa, nullptr, argv, environ);
+    ::posix_spawn_file_actions_destroy(&fa);
+    if (spawn_rc != 0) {
         ::close(in_p[0]); ::close(in_p[1]); ::close(out_p[0]); ::close(out_p[1]);
-        if (err) *err = "fork() failed";
+        if (err) *err = "failed to start python3 (needed for image input): " + std::string(std::strerror(spawn_rc));
         return false;
-    }
-    if (pid == 0) {
-        ::dup2(in_p[0], STDIN_FILENO);
-        ::dup2(out_p[1], STDOUT_FILENO);
-        ::close(in_p[0]); ::close(in_p[1]); ::close(out_p[0]); ::close(out_p[1]);
-        ::execlp("python3", "python3", "-c", kScript, static_cast<char*>(nullptr));
-        ::_exit(127);
     }
     ::close(in_p[0]);
     ::close(out_p[1]);
@@ -266,6 +303,7 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
         }
     }
 
+
     // 2. Bilinearly interpolate 48x48 pos_embed to (gh, gw) in merge-block order
     const float* pos_emb = get_f32("model.visual.pos_embed.weight"); // [48*48, 1152]
     const int side = 48;
@@ -313,6 +351,7 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
         inv_freq[i] = 1.0f / std::pow(10000.0f, static_cast<float>(2 * i) / static_cast<float>(sp_dim));
     }
 
+
     // 3. Run 27 ViT blocks
     std::vector<float> xn(np * d), qkv(np * 3 * d), attn_o(np * d), proj_o(np * d);
     std::vector<float> fc1(np * inter), fc2(np * d);
@@ -341,9 +380,10 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
             }
         }
 
-        // Bidirectional self-attention
-        std::vector<float> scores(np);
-        for (int hh = 0; hh < nh; ++hh) {
+        // Bidirectional self-attention, parallel across heads (each head writes
+        // its own slice of attn_o, so no locking is needed).
+        auto run_head = [&](int hh) {
+            std::vector<float> scores(static_cast<size_t>(np));
             for (int qi = 0; qi < np; ++qi) {
                 const float* qp = qkv.data() + (qi * 3 + 0) * d + hh * hd;
                 float mx = -1e30f;
@@ -351,20 +391,37 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
                     const float* kp = qkv.data() + (ki * 3 + 1) * d + hh * hd;
                     float dot = 0.0f;
                     for (int k = 0; k < hd; ++k) dot += qp[k] * kp[k];
-                    scores[ki] = dot * scale;
-                    if (scores[ki] > mx) mx = scores[ki];
+                    scores[static_cast<size_t>(ki)] = dot * scale;
+                    if (scores[static_cast<size_t>(ki)] > mx) mx = scores[static_cast<size_t>(ki)];
                 }
                 float sum = 0.0f;
-                for (int ki = 0; ki < np; ++ki) { scores[ki] = std::exp(scores[ki] - mx); sum += scores[ki]; }
+                for (int ki = 0; ki < np; ++ki) {
+                    float e = std::exp(scores[static_cast<size_t>(ki)] - mx);
+                    scores[static_cast<size_t>(ki)] = e;
+                    sum += e;
+                }
                 float invs = 1.0f / sum;
                 float* op = attn_o.data() + qi * d + hh * hd;
                 for (int k = 0; k < hd; ++k) op[k] = 0.0f;
                 for (int ki = 0; ki < np; ++ki) {
-                    float w = scores[ki] * invs;
+                    float w = scores[static_cast<size_t>(ki)] * invs;
                     const float* vp = qkv.data() + (ki * 3 + 2) * d + hh * hd;
                     for (int k = 0; k < hd; ++k) op[k] += w * vp[k];
                 }
             }
+        };
+        int nt = std::max(1, std::min(nh, std::max(1, static_cast<int>(std::thread::hardware_concurrency()))));
+        if (nt == 1) {
+            for (int hh = 0; hh < nh; ++hh) run_head(hh);
+        } else {
+            std::vector<std::thread> hws;
+            hws.reserve(static_cast<size_t>(nt));
+            for (int t = 0; t < nt; ++t) {
+                hws.emplace_back([&, t]() {
+                    for (int hh = t; hh < nh; hh += nt) run_head(hh);
+                });
+            }
+            for (auto& th : hws) th.join();
         }
         matmul_q8_f32(get_q8(pfx + "attn.proj.weight"), attn_o.data(), get_f32(pfx + "attn.proj.bias"), proj_o.data(), np, d, d);
         for (int i = 0; i < np * d; ++i) h[i] += proj_o[i];

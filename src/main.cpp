@@ -20,9 +20,12 @@ int main(int argc, char** argv) {
     agnes::EngineConfig cfg;
     if (const char* v = std::getenv("AGNES_MODEL_DIR")) cfg.model_dir = v;
     if (const char* v = std::getenv("AGNES_PACK_DIR")) cfg.pack_dir = v;
+    if (const char* v = std::getenv("AGNES_PROMPT_CACHE_SLOTS")) cfg.prompt_cache_slots = std::atoi(v);
     std::string host = "127.0.0.1";
     int port = 8080;
     std::string warm_prefix_file;
+    std::string api_key = std::getenv("AGNES_API_KEY") ? std::getenv("AGNES_API_KEY") : "";
+    size_t max_queue = std::getenv("AGNES_MAX_QUEUE") ? static_cast<size_t>(std::atoll(std::getenv("AGNES_MAX_QUEUE"))) : 8;
     auto prefix_cache_path = []() -> std::string {
         const char* home = std::getenv("HOME");
         return std::string(home ? home : ".") + "/.cache/agnes/claude_prefix.bin";
@@ -50,6 +53,9 @@ int main(int argc, char** argv) {
         else if (a == "--promote" && i + 1 < argc) cfg.promote_per_token = std::atoi(argv[++i]);
         else if (a == "--no-graphs") cfg.use_cuda_graphs = false;
         else if (a == "--warm-prefix-file" && i + 1 < argc) warm_prefix_file = argv[++i];
+        else if (a == "--prompt-cache-slots" && i + 1 < argc) cfg.prompt_cache_slots = std::atoi(argv[++i]);
+        else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
+        else if (a == "--max-queue" && i + 1 < argc) max_queue = static_cast<size_t>(std::atoll(argv[++i]));
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: agnes-server --model-dir DIR --pack-dir DIR [--host 127.0.0.1] [--port 8080]\n"
                         "                    (or set AGNES_MODEL_DIR and AGNES_PACK_DIR)\n"
@@ -57,7 +63,8 @@ int main(int argc, char** argv) {
                         "                    [--prefetch 0] [--rebalance 32] [--profile PATH] [--no-mtp]\n"
                         "                    [--cpu-fallback-frac 0] [--no-cpu-fallback]\n"
                         "                    [--adapt-min-gain 0.5] [--adapt-swaps 512] [--rebalance 64] [--no-adapt-async]\n"
-                        "                    [--promote 96]\n");
+                        "                    [--promote 96] [--prompt-cache-slots 3] [--api-key KEY] [--max-queue 8]\n"
+                        "                    Env: AGNES_VISION_MAX_PIXELS (default 147456), AGNES_PROMPT_CACHE_SLOTS, AGNES_API_KEY, AGNES_MAX_QUEUE\n");
             return 0;
         }
     }
@@ -106,6 +113,8 @@ int main(int argc, char** argv) {
     }
 
     agnes::HttpServer server(engine);
+    server.set_api_key(api_key);
+    server.set_max_queue(max_queue);
     g_server = &server;
     std::signal(SIGINT, on_signal);
     std::signal(SIGTERM, on_signal);

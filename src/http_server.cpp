@@ -1,5 +1,6 @@
 #include "http_server.hpp"
 #include "chat_encoder.hpp"
+#include "multimodal.hpp"
 #include "webui_html.hpp"
 
 #include <arpa/inet.h>
@@ -19,6 +20,35 @@ namespace agnes {
 HttpServer::HttpServer(AgnesEngine& engine) : engine_(engine) {}
 
 HttpServer::~HttpServer() { stop(); }
+
+HttpServer::InferGuard::InferGuard(HttpServer* s) {
+    if (s && s->try_enter_inference()) srv = s;
+}
+
+HttpServer::InferGuard::~InferGuard() {
+    if (srv) srv->leave_inference();
+}
+
+bool HttpServer::try_enter_inference() {
+    int cur = infer_slots_.load(std::memory_order_relaxed);
+    while (static_cast<size_t>(cur) < max_queue_) {
+        if (infer_slots_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel)) return true;
+    }
+    return false;
+}
+
+void HttpServer::leave_inference() {
+    infer_slots_.fetch_sub(1, std::memory_order_acq_rel);
+}
+
+// True when the client has closed its side of the connection (e.g. pressed Stop).
+static bool peer_closed(int fd) {
+    char c = 0;
+    ssize_t r = ::recv(fd, &c, 1, MSG_PEEK | MSG_DONTWAIT);
+    if (r == 0) return true;
+    if (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    return false;
+}
 
 bool HttpServer::start(const std::string& host, int port, std::string* err) {
     listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
@@ -100,6 +130,7 @@ static const char* status_text(int code) {
     switch (code) {
         case 200: return "OK";
         case 400: return "Bad Request";
+        case 401: return "Unauthorized";
         case 404: return "Not Found";
         case 500: return "Internal Server Error";
         case 503: return "Service Unavailable";
@@ -248,50 +279,6 @@ static bool attach_images_to_params(
     return true;
 }
 
-// Map every image-pad token in the prompt to its embedding and build the 3D
-// M-RoPE positions. Text tokens use (p, p, p) and advance p by one. Each image
-// block of HxW merged tokens uses (p, p + row, p + col) and advances p by
-// max(H, W), matching AgnesMoeModel.get_rope_index.
-static void map_image_positions(const std::vector<int>& prompt_ids, GenerateParams& params,
-                                const std::vector<std::pair<int, int>>& img_merged_grids) {
-    if (params.extra_image_embeds.empty()) return;
-    std::vector<int> pad_pos;
-    for (size_t i = 0; i < prompt_ids.size(); ++i) {
-        if (prompt_ids[i] == kTokImagePad) pad_pos.push_back(static_cast<int>(i));
-    }
-    params.image_token_positions = pad_pos;
-    params.mrope_positions.assign(prompt_ids.size(), std::array<int, 3>{0, 0, 0});
-
-    int cur = 0;
-    size_t pad_idx = 0, img_idx = 0;
-    for (size_t i = 0; i < prompt_ids.size();) {
-        if (pad_idx < pad_pos.size() && static_cast<int>(i) == pad_pos[pad_idx]) {
-            int gh = 1, gw = 1;
-            if (img_idx < img_merged_grids.size()) {
-                gh = std::max(1, img_merged_grids[img_idx].first);
-                gw = std::max(1, img_merged_grids[img_idx].second);
-            }
-            int avail = 0;
-            while (i + static_cast<size_t>(avail) < prompt_ids.size() && avail < gh * gw &&
-                   prompt_ids[i + static_cast<size_t>(avail)] == kTokImagePad) {
-                ++avail;
-            }
-            if (avail == 0) { params.mrope_positions[i] = {cur, cur, cur}; ++cur; ++i; continue; }
-            for (int j = 0; j < avail; ++j) {
-                params.mrope_positions[i + static_cast<size_t>(j)] = {cur, cur + j / gw, cur + j % gw};
-            }
-            cur += std::max(gh, gw);
-            pad_idx += static_cast<size_t>(avail);
-            img_idx++;
-            i += static_cast<size_t>(avail);
-            continue;
-        }
-        params.mrope_positions[i] = {cur, cur, cur};
-        ++cur;
-        ++i;
-    }
-}
-
 static void parse_sampling_penalties(const JsonValue& req, GenerateParams& gp) {
     if (req.has("repeat_penalty")) gp.repeat_penalty = static_cast<float>(req.at("repeat_penalty").get_num(gp.repeat_penalty));
     else if (req.has("repetition_penalty")) gp.repeat_penalty = static_cast<float>(req.at("repetition_penalty").get_num(gp.repeat_penalty));
@@ -315,6 +302,11 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
         send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"engine loading\"}}");
         return;
     }
+    InferGuard guard(this);
+    if (!guard.ok()) {
+        send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"server busy, try again\"}}");
+        return;
+    }
     auto msgs = parse_openai_messages(req.at("messages"));
     JsonValue tools = req.at("tools");
     bool stream = req.at("stream").get_bool(false);
@@ -333,22 +325,33 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
     gp.top_k = static_cast<int>(req.at("top_k").get_int(20));
     parse_sampling_penalties(req, gp);
 
+    // Open the stream early so the client sees headers while the image encodes.
+    bool sse_open = false;
+    if (stream) { send_sse_headers(fd); sse_open = true; }
+
     std::vector<int> img_counts;
     std::vector<std::pair<int, int>> img_grids;
     std::string img_err;
     if (!attach_images_to_params(engine_, msgs, gp, img_counts, img_grids, &img_err)) {
-        send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        if (sse_open) {
+            send_sse_event(fd, "", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+            const char* done = "data: [DONE]\n\n";
+            send_raw(fd, done, std::strlen(done));
+        } else {
+            send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        }
         return;
     }
     auto prompt_ids = AgnesMoeChatEncoder::render_tokens(
         engine_.tokenizer(), msgs, tools, true, eff, true, img_counts);
-    map_image_positions(prompt_ids, gp, img_grids);
+    if (!gp.extra_image_embeds.empty()) {
+        build_image_positions(prompt_ids, img_grids, gp.image_token_positions, gp.mrope_positions);
+    }
 
     std::string cid = "chatcmpl-" + std::to_string(now_us());
     int64_t created = static_cast<int64_t>(std::time(nullptr));
 
     if (stream) {
-        send_sse_headers(fd);
         bool in_think = (eff != "off");
         bool in_tool = false, had_tool = false;
         int tool_index = 0;
@@ -431,6 +434,7 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
 
         std::string utf8_buf;
         auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
+            if (peer_closed(fd)) return false;
             if (tid == kTokThinkClose) {
                 std::string rem = utf8_buf; utf8_buf.clear();
                 if (!rem.empty()) emit_delta(in_think ? rem : "", in_think ? "" : rem, nullptr);
@@ -483,6 +487,7 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
 
     std::string raw_out;
     auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
+        if (peer_closed(fd)) return false;
         raw_out += engine_.tokenizer().decode_token(tid);
         return true;
     });
@@ -535,6 +540,11 @@ void HttpServer::handle_openai_completions(int fd, const JsonValue& req) {
         send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"engine loading\"}}");
         return;
     }
+    InferGuard guard(this);
+    if (!guard.ok()) {
+        send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"server busy, try again\"}}");
+        return;
+    }
     std::string prompt = req.at("prompt").get_str();
     auto ids = engine_.tokenizer().tokenize_segment(prompt, true);
     GenerateParams gp;
@@ -548,6 +558,7 @@ void HttpServer::handle_openai_completions(int fd, const JsonValue& req) {
     if (stream) {
         send_sse_headers(fd);
         auto st = engine_.generate(ids, gp, [&](int tid) -> bool {
+            if (peer_closed(fd)) return false;
             if (engine_.tokenizer().is_special(tid)) return true;
             JsonValue o = JsonValue::make_obj();
             o["id"] = JsonValue::make_str(cid);
@@ -570,6 +581,7 @@ void HttpServer::handle_openai_completions(int fd, const JsonValue& req) {
 
     std::string out;
     auto st = engine_.generate(ids, gp, [&](int tid) -> bool {
+        if (peer_closed(fd)) return false;
         if (!engine_.tokenizer().is_special(tid)) out += engine_.tokenizer().decode_token(tid);
         return true;
     });
@@ -589,6 +601,11 @@ void HttpServer::handle_openai_completions(int fd, const JsonValue& req) {
 void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     if (!engine_.is_ready()) {
         send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"engine loading\"}}");
+        return;
+    }
+    InferGuard guard(this);
+    if (!guard.ok()) {
+        send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"server busy, try again\"}}");
         return;
     }
     std::vector<ChatMessage> msgs;
@@ -612,21 +629,28 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     gp.max_new_tokens = static_cast<int>(req.at("max_tokens").get_int(512));
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     parse_sampling_penalties(req, gp);
+    bool sse_open = false;
+    if (stream) { send_sse_headers(fd); sse_open = true; }
     std::vector<int> img_counts;
     std::vector<std::pair<int, int>> img_grids;
     std::string img_err;
     if (!attach_images_to_params(engine_, msgs, gp, img_counts, img_grids, &img_err)) {
-        send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        if (sse_open) {
+            send_sse_event(fd, "error", "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":" + json_escape(img_err) + "}}");
+        } else {
+            send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        }
         return;
     }
     auto prompt_ids = AgnesMoeChatEncoder::render_tokens(
         engine_.tokenizer(), msgs, req.at("tools"), true, eff, true, img_counts);
-    map_image_positions(prompt_ids, gp, img_grids);
+    if (!gp.extra_image_embeds.empty()) {
+        build_image_positions(prompt_ids, img_grids, gp.image_token_positions, gp.mrope_positions);
+    }
 
     std::string mid = "msg_" + std::to_string(now_us());
 
     if (stream) {
-        send_sse_headers(fd);
         JsonValue ms = JsonValue::make_obj();
         ms["type"] = JsonValue::make_str("message_start");
         JsonValue mobj = JsonValue::make_obj();
@@ -727,6 +751,7 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
             }
         };
         auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
+            if (peer_closed(fd)) return false;
             if (tid == kTokThinkClose) {
                 std::string rem = flush_utf8(utf8_buf);
                 flush_text_ready(rem);
@@ -783,7 +808,11 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     }
 
     std::string raw;
-    auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool { raw += engine_.tokenizer().decode_token(tid); return true; });
+    auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
+        if (peer_closed(fd)) return false;
+        raw += engine_.tokenizer().decode_token(tid);
+        return true;
+    });
     auto parsed = AgnesMoeChatEncoder::parse_assistant_response(raw, think_on);
     JsonValue content = JsonValue::make_arr();
     if (!parsed.reasoning_content.empty()) {
@@ -853,6 +882,11 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
         send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"engine loading\"}}");
         return;
     }
+    InferGuard guard(this);
+    if (!guard.ok()) {
+        send_response(fd, 503, "application/json", "{\"error\":{\"message\":\"server busy, try again\"}}");
+        return;
+    }
     std::vector<ChatMessage> msgs;
     if (req.has("instructions") && req.at("instructions").is_str()) {
         msgs.push_back({"system", req.at("instructions").str_val, "", {}, {}});
@@ -874,22 +908,30 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
     parse_sampling_penalties(req, gp);
     bool stream = req.at("stream").get_bool(false);
 
+    bool sse_open = false;
+    if (stream) { send_sse_headers(fd); sse_open = true; }
     std::vector<int> img_counts;
     std::vector<std::pair<int, int>> img_grids;
     std::string img_err;
     if (!attach_images_to_params(engine_, msgs, gp, img_counts, img_grids, &img_err)) {
-        send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        if (sse_open) {
+            send_sse_event(fd, "error", "{\"type\":\"error\",\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        } else {
+            send_response(fd, 400, "application/json", "{\"error\":{\"message\":" + json_escape(img_err) + "}}");
+        }
         return;
     }
     auto prompt_ids = AgnesMoeChatEncoder::render_tokens(
         engine_.tokenizer(), msgs, req.at("tools"), true, eff, true, img_counts);
-    map_image_positions(prompt_ids, gp, img_grids);
+    if (!gp.extra_image_embeds.empty()) {
+        build_image_positions(prompt_ids, img_grids, gp.image_token_positions, gp.mrope_positions);
+    }
     std::string rid = "resp_" + std::to_string(now_us());
 
     if (stream) {
-        send_sse_headers(fd);
         bool in_think = (eff != "off");
         engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
+            if (peer_closed(fd)) return false;
             if (tid == kTokThinkClose) { in_think = false; return true; }
             if (engine_.tokenizer().is_special(tid)) return true;
             JsonValue ev = JsonValue::make_obj();
@@ -903,7 +945,11 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
     }
 
     std::string raw;
-    auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool { raw += engine_.tokenizer().decode_token(tid); return true; });
+    auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
+        if (peer_closed(fd)) return false;
+        raw += engine_.tokenizer().decode_token(tid);
+        return true;
+    });
     auto parsed = AgnesMoeChatEncoder::parse_assistant_response(raw, eff != "off");
     JsonValue resp = JsonValue::make_obj();
     resp["id"] = JsonValue::make_str(rid);
@@ -962,7 +1008,16 @@ void HttpServer::handle_client(int fd) {
     std::string method, path;
     iss >> method >> path;
     size_t qpos = path.find('?');
-    if (qpos != std::string::npos) path = path.substr(0, qpos);
+    std::string query_api_key;
+    if (qpos != std::string::npos) {
+        std::string query = path.substr(qpos + 1);
+        size_t kp = query.find("api_key=");
+        if (kp != std::string::npos) {
+            size_t kend = query.find('&', kp);
+            query_api_key = query.substr(kp + 8, kend == std::string::npos ? std::string::npos : kend - (kp + 8));
+        }
+        path = path.substr(0, qpos);
+    }
 
     if (method == "OPTIONS") {
         send_response(fd, 200, "text/plain", "");
@@ -972,6 +1027,7 @@ void HttpServer::handle_client(int fd) {
     // Parse Content-Length (HTTP header names are case-insensitive).
     size_t content_len = 0;
     bool has_content_len = false;
+    std::string auth_bearer, auth_x_api_key;
     {
         size_t p = 0;
         while (p < header.size()) {
@@ -993,7 +1049,16 @@ void HttpServer::handle_client(int fd) {
                 }
                 content_len = static_cast<size_t>(n);
                 has_content_len = true;
-                break;
+            } else if (name == "authorization") {
+                std::string val = line.substr(colon + 1);
+                size_t s = val.find_first_not_of(" \t");
+                if (s != std::string::npos) val = val.substr(s);
+                if (val.size() > 7 && (val.compare(0, 7, "Bearer ") == 0 || val.compare(0, 7, "bearer ") == 0)) auth_bearer = val.substr(7);
+            } else if (name == "x-api-key") {
+                std::string val = line.substr(colon + 1);
+                size_t s = val.find_first_not_of(" \t");
+                if (s != std::string::npos) val = val.substr(s);
+                auth_x_api_key = val;
             }
         }
     }
@@ -1007,6 +1072,18 @@ void HttpServer::handle_client(int fd) {
         body.append(tmp, static_cast<size_t>(r));
     }
     if (content_len > 0 && body.size() > content_len) body.resize(content_len);
+
+    // Optional API-key check (set --api-key or AGNES_API_KEY). Health checks and
+    // the WebUI page stay open; the WebUI passes ?api_key=KEY to its own fetches.
+    if (!api_key_.empty()) {
+        bool is_open = method == "GET" && (path == "/" || path == "/index.html" ||
+            path == "/health" || path == "/healthz" || path == "/ready" || path == "/readyz");
+        bool ok = auth_bearer == api_key_ || auth_x_api_key == api_key_ || query_api_key == api_key_;
+        if (!is_open && !ok) {
+            send_response(fd, 401, "application/json", "{\"error\":{\"message\":\"unauthorized (set Authorization: Bearer KEY)\"}}");
+            return;
+        }
+    }
 
     // Built-in WebUI
     if (method == "GET" && (path == "/" || path == "/index.html")) {
@@ -1075,6 +1152,19 @@ void HttpServer::handle_client(int fd) {
             engine_.mtp_gate().set_max_draft_len(static_cast<int>(req.at("max_draft_len").get_int(2)));
         }
         send_response(fd, 200, "application/json", "{\"ok\":true,\"mode\":" + json_escape(mode) + "}");
+        return;
+    }
+    if (method == "POST" && path == "/api/control/vision") {
+        JsonValue req; json_parse(body, req);
+        bool unload = req.at("unload").get_bool(false);
+        bool clear = req.at("clear_cache").get_bool(false);
+        if (unload) engine_.vision().unload();
+        if (clear) engine_.vision().clear_cache();
+        JsonValue r = JsonValue::make_obj();
+        r["ok"] = JsonValue::make_bool(true);
+        r["loaded"] = JsonValue::make_bool(engine_.vision().is_loaded());
+        r["cached_images"] = JsonValue::make_num(static_cast<double>(engine_.vision().cached_images()));
+        send_response(fd, 200, "application/json", json_dump(r));
         return;
     }
 

@@ -1,4 +1,5 @@
 #include "engine.hpp"
+#include "multimodal.hpp"
 #include "kernels.cuh"
 #include "safetensors.hpp"
 
@@ -1757,26 +1758,23 @@ GenerateStats AgnesEngine::generate(
     reset_penalty_history(prompt_ids, n_prompt, params);
 
     // Signature of the image embeddings; the cached state is valid only for the same images.
-    uint64_t img_sig = 0;
-    if (!params.extra_image_embeds.empty()) {
-        uint64_t h = 1469598103934665603ULL;
-        const uint8_t* bytes = reinterpret_cast<const uint8_t*>(params.extra_image_embeds.data());
-        size_t nb = params.extra_image_embeds.size() * sizeof(float);
-        for (size_t b = 0; b < nb; ++b) { h ^= bytes[b]; h *= 1099511628211ULL; }
-        img_sig = h ? h : 1;
-    }
-    // Reuse cached prompt state when the cached prompt is a prefix of this prompt.
-    // Image prompts are cached too; the signature check keeps them apart.
+    const uint64_t img_sig = image_embed_signature(params.extra_image_embeds);
+    // Reuse a cached prompt state when the cached prompt is a prefix of this prompt.
+    // Image prompts are cached too; the signature check keeps them apart. When
+    // several slots match, take the longest prefix.
     int prefill_from = 0;
     bool restored = false;
-    if (!cached_prefix_ids_.empty() && cached_state_.size() >= 1024 &&
-        cached_image_sig_ == img_sig &&
-        cached_prefix_ids_.size() <= static_cast<size_t>(n_prompt) &&
-        std::equal(cached_prefix_ids_.begin(), cached_prefix_ids_.end(), prompt_ids.begin())) {
-        if (restore_state(cached_state_)) {
-            prefill_from = static_cast<int>(cached_prefix_ids_.size());
-            restored = true;
-        }
+    PromptStateCache* match = nullptr;
+    for (auto& e : prompt_cache_) {
+        if (e.state.size() < 1024 || e.image_sig != img_sig) continue;
+        if (e.ids.size() > static_cast<size_t>(n_prompt)) continue;
+        if (!std::equal(e.ids.begin(), e.ids.end(), prompt_ids.begin())) continue;
+        if (!match || e.ids.size() > match->ids.size()) match = &e;
+    }
+    if (match && restore_state(match->state)) {
+        prefill_from = static_cast<int>(match->ids.size());
+        match->stamp = prompt_cache_tick_++;
+        restored = true;
     }
     if (!restored && !sys_prefix_ids_.empty() && !sys_prefix_state_.empty() &&
         sys_prefix_ids_.size() < static_cast<size_t>(n_prompt) &&
@@ -1818,11 +1816,27 @@ GenerateStats AgnesEngine::generate(
         cudaMemcpy(h_logits_.data(), d_logits_, kVocabSize * sizeof(float), cudaMemcpyDeviceToHost);
     }
 
-    // Snapshot prompt state so the next request with the same prefix skips prefill
+    // Snapshot prompt state so a later request with the same prefix skips prefill
     if (n_prompt >= 8) {
-        cached_prefix_ids_.assign(prompt_ids.begin(), prompt_ids.begin() + n_prompt);
-        cached_image_sig_ = img_sig;
-        snapshot_state(cached_state_);
+        PromptStateCache* slot = nullptr;
+        for (auto& e : prompt_cache_) {
+            if (e.image_sig == img_sig && e.ids.size() == static_cast<size_t>(n_prompt) &&
+                std::equal(e.ids.begin(), e.ids.end(), prompt_ids.begin())) { slot = &e; break; }
+        }
+        if (!slot) {
+            const int max_slots = std::max(1, cfg_.prompt_cache_slots);
+            if (static_cast<int>(prompt_cache_.size()) < max_slots) {
+                prompt_cache_.emplace_back();
+                slot = &prompt_cache_.back();
+            } else {
+                slot = &*std::min_element(prompt_cache_.begin(), prompt_cache_.end(),
+                    [](const PromptStateCache& a, const PromptStateCache& b) { return a.stamp < b.stamp; });
+            }
+        }
+        slot->ids.assign(prompt_ids.begin(), prompt_ids.begin() + n_prompt);
+        slot->image_sig = img_sig;
+        slot->stamp = prompt_cache_tick_++;
+        snapshot_state(slot->state);
     }
 
     // 2. Decode loop with adaptive MTP speculative verification
@@ -2121,6 +2135,21 @@ JsonValue AgnesEngine::telemetry_json() const {
     mtp["drafted_tokens"] = JsonValue::make_num(static_cast<double>(mt.drafted_tokens));
     mtp["accepted_tokens"] = JsonValue::make_num(static_cast<double>(mt.accepted_tokens));
     j["mtp"] = std::move(mtp);
+
+    // Vision encoder and prompt cache state
+    JsonValue vis = JsonValue::make_obj();
+    vis["available"] = JsonValue::make_bool(vision_.is_ready());
+    vis["loaded"] = JsonValue::make_bool(vision_.is_loaded());
+    vis["weights_mb"] = JsonValue::make_num(vision_.weights_bytes() / (1024.0 * 1024.0));
+    vis["cached_images"] = JsonValue::make_num(static_cast<double>(vision_.cached_images()));
+    vis["images_encoded"] = JsonValue::make_num(static_cast<double>(vision_.images_encoded()));
+    vis["cache_hits"] = JsonValue::make_num(static_cast<double>(vision_.image_cache_hits()));
+    vis["last_encode_ms"] = JsonValue::make_num(vision_.last_encode_ms());
+    j["vision"] = std::move(vis);
+    JsonValue pc = JsonValue::make_obj();
+    pc["slots_used"] = JsonValue::make_num(static_cast<double>(prompt_cache_.size()));
+    pc["slots_max"] = JsonValue::make_num(cfg_.prompt_cache_slots);
+    j["prompt_cache"] = std::move(pc);
 
     return j;
 }

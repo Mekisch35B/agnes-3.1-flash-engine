@@ -11,6 +11,7 @@
 #include <spawn.h>
 #include <sys/wait.h>
 #include <thread>
+#include <chrono>
 #include <unistd.h>
 #if defined(__AVX2__)
 #include <immintrin.h>
@@ -57,7 +58,8 @@ bool VisionEncoder::ensure_loaded(std::string* err) {
     bool ok = SafetensorsIndex::pread_fd(fd, hdr.data_offset, blob_.data(), payload);
     ::close(fd);
     if (!ok) { blob_.clear(); if (err) *err = "failed reading vision.bin payload"; return false; }
-    loaded_ = true;
+    weights_bytes_.store(payload);
+    loaded_.store(true);
     return true;
 }
 
@@ -65,7 +67,13 @@ void VisionEncoder::unload() {
     std::lock_guard<std::recursive_mutex> lk(mu_);
     blob_.clear();
     blob_.shrink_to_fit();
-    loaded_ = false;
+    weights_bytes_.store(0);
+    loaded_.store(false);
+}
+
+void VisionEncoder::clear_cache() {
+    std::lock_guard<std::recursive_mutex> lk(mu_);
+    image_cache_.clear();
 }
 
 const float* VisionEncoder::get_f32(const std::string& name) const {
@@ -105,41 +113,55 @@ void VisionEncoder::matmul_q8_f32(const BlockQ8_0* W, const float* x, const floa
             const int first_blk = static_cast<int>(base / 32);
             const int last_blk = static_cast<int>((base + in_d - 1) / 32);
             float bias = b ? b[o] : 0.0f;
-            for (int s = 0; s < seq; ++s) {
-                const float* xs = x + s * in_d;
-                float acc = bias;
+            // Process 4 tokens per weight pass so each int8 weight block is
+            // converted to float once and reused. Same math, about 2x faster.
+            for (int s0 = 0; s0 < seq; s0 += 4) {
+                const int cnt = std::min(4, seq - s0);
+                float acc[4] = {bias, bias, bias, bias};
                 for (int blk = first_blk; blk <= last_blk; ++blk) {
                     const size_t bs = static_cast<size_t>(blk) * 32;
                     const int lo = (bs < base) ? static_cast<int>(base - bs) : 0;
                     const int hi = (bs + 32 > base + in_d) ? static_cast<int>(base + in_d - bs) : 32;
                     const BlockQ8_0& wb = W[blk];
                     const float d = fp16_to_f32(wb.d);
-                    const float* xb = xs + (bs + lo - base);
-                    float bsum = 0.0f;
                     if (lo == 0 && hi == 32) {
 #if defined(__AVX2__)
-                        __m256 vacc = _mm256_setzero_ps();
+                        __m256 vacc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(),
+                                          _mm256_setzero_ps(), _mm256_setzero_ps()};
                         for (int k = 0; k < 32; k += 8) {
                             __m128i bytes = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(wb.qs + k));
                             __m256 wf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(bytes));
-                            __m256 xf = _mm256_loadu_ps(xb + k);
-                            vacc = _mm256_fmadd_ps(wf, xf, vacc);
+                            for (int t = 0; t < cnt; ++t) {
+                                const float* xb = x + static_cast<size_t>(s0 + t) * in_d + (bs - base) + k;
+                                vacc[t] = _mm256_fmadd_ps(wf, _mm256_loadu_ps(xb), vacc[t]);
+                            }
                         }
-                        __m128 lo4 = _mm256_castps256_ps128(vacc);
-                        __m128 hi4 = _mm256_extractf128_ps(vacc, 1);
-                        __m128 s4 = _mm_add_ps(lo4, hi4);
-                        s4 = _mm_hadd_ps(s4, s4);
-                        s4 = _mm_hadd_ps(s4, s4);
-                        bsum = _mm_cvtss_f32(s4);
+                        for (int t = 0; t < cnt; ++t) {
+                            __m128 lo4 = _mm256_castps256_ps128(vacc[t]);
+                            __m128 hi4 = _mm256_extractf128_ps(vacc[t], 1);
+                            __m128 s4 = _mm_add_ps(lo4, hi4);
+                            s4 = _mm_hadd_ps(s4, s4);
+                            s4 = _mm_hadd_ps(s4, s4);
+                            acc[t] += d * _mm_cvtss_f32(s4);
+                        }
 #else
-                        for (int k = 0; k < 32; ++k) bsum += wb.qs[k] * xb[k];
+                        for (int t = 0; t < cnt; ++t) {
+                            const float* xb = x + static_cast<size_t>(s0 + t) * in_d + (bs - base);
+                            float bsum = 0.0f;
+                            for (int k = 0; k < 32; ++k) bsum += wb.qs[k] * xb[k];
+                            acc[t] += d * bsum;
+                        }
 #endif
                     } else {
-                        for (int k = lo; k < hi; ++k) bsum += wb.qs[k] * xb[k - lo];
+                        for (int t = 0; t < cnt; ++t) {
+                            const float* xb = x + static_cast<size_t>(s0 + t) * in_d + (bs + lo - base);
+                            float bsum = 0.0f;
+                            for (int k = lo; k < hi; ++k) bsum += wb.qs[k] * xb[k - lo];
+                            acc[t] += d * bsum;
+                        }
                     }
-                    acc += d * bsum;
                 }
-                y[s * out_d + o] = acc;
+                for (int t = 0; t < cnt; ++t) y[static_cast<size_t>(s0 + t) * out_d + o] = acc[t];
             }
         }
     });
@@ -189,14 +211,15 @@ static bool run_python_decode(const std::string& b64, std::vector<uint8_t>& out,
     // min_pixels follows preprocessor_config.json (65536). max_pixels is capped
     // below the model limit so the CPU vision pass stays fast enough to use.
     static const char* kScript =
-        "import base64, io, math, struct, sys\n"
+        "import base64, io, math, os, struct, sys\n"
         "from PIL import Image\n"
         "raw = base64.b64decode(sys.stdin.buffer.read())\n"
         "im = Image.open(io.BytesIO(raw)).convert('RGB')\n"
         "w, h = im.size\n"
         "factor = 32\n"
         "min_p = 65536\n"
-        "max_p = 147456\n"
+        "max_p = int(os.environ.get('AGNES_VISION_MAX_PIXELS', '147456'))\n"
+        "if max_p < min_p: max_p = min_p\n"
         "hb = max(factor, int(round(h / factor)) * factor)\n"
         "wb = max(factor, int(round(w / factor)) * factor)\n"
         "if hb * wb > max_p:\n"
@@ -276,8 +299,8 @@ static bool run_python_decode(const std::string& b64, std::vector<uint8_t>& out,
     return true;
 }
 
-void VisionEncoder::decode_and_preprocess_image(
-    const std::string& data_uri, std::vector<float>& patches, int& gh, int& gw, std::string* err) {
+bool VisionEncoder::decode_image_rgb(const std::string& data_uri, std::vector<uint8_t>& rgb,
+                                     int& gh, int& gw, std::string* err) {
     std::string b64 = data_uri;
     size_t comma = data_uri.find(',');
     if (data_uri.rfind("data:", 0) == 0 && comma != std::string::npos) {
@@ -285,20 +308,24 @@ void VisionEncoder::decode_and_preprocess_image(
     }
 
     std::vector<uint8_t> decoded;
-    if (!run_python_decode(b64, decoded, err)) return;
-    if (decoded.size() < 8) { if (err) *err = "truncated image header"; return; }
+    if (!run_python_decode(b64, decoded, err)) return false;
+    if (decoded.size() < 8) { if (err) *err = "truncated image header"; return false; }
     int32_t dims[2] = {0, 0};
     std::memcpy(dims, decoded.data(), 8);
     gh = dims[0]; gw = dims[1];
     if (gh <= 0 || gw <= 0 || (gh % 2) != 0 || (gw % 2) != 0) {
         if (err) *err = "bad decoded image dimensions";
-        return;
+        return false;
     }
     int H = gh * 16, W = gw * 16;
     size_t need = static_cast<size_t>(H) * W * 3;
-    if (decoded.size() != 8 + need) { if (err) *err = "truncated RGB pixels"; return; }
-    const uint8_t* rgb = decoded.data() + 8;
+    if (decoded.size() != 8 + need) { if (err) *err = "truncated RGB pixels"; return false; }
+    rgb.assign(decoded.begin() + 8, decoded.end());
+    return true;
+}
 
+void VisionEncoder::preprocess_rgb(const std::vector<uint8_t>& rgb, int gh, int gw, std::vector<float>& patches) {
+    const int W = gw * 16;
     // Reorder into spatial-merge block order (2x2 patches grouped together) matching AgnesMoeVisionPatchMerger
     // Patch vector layout: [C=3, T=2 (duplicated single frame), pH=16, pW=16] = 1536 floats per patch
     int np = gh * gw;
@@ -327,21 +354,48 @@ void VisionEncoder::decode_and_preprocess_image(
     }
 }
 
+static uint64_t hash_bytes(const void* data, size_t n, uint64_t seed) {
+    const uint8_t* p = static_cast<const uint8_t*>(data);
+    uint64_t h = seed;
+    for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ULL; }
+    return h;
+}
+
 bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& out, std::string* err) {
     std::lock_guard<std::recursive_mutex> lk(mu_);
+    auto tick = [&]() { return cache_tick_++; };
+    // Fast path: same data URI string as a cached image.
     for (auto& ce : image_cache_) {
         if (ce.uri == data_uri) {
             out = ce.result;
-            ce.stamp = cache_tick_++;
+            ce.stamp = tick();
+            image_cache_hits_.fetch_add(1);
+            return true;
+        }
+    }
+    auto t_start = std::chrono::steady_clock::now();
+    std::vector<uint8_t> rgb;
+    int gh = 0, gw = 0;
+    if (!decode_image_rgb(data_uri, rgb, gh, gw, err)) return false;
+    // Second path: same decoded pixels (e.g. the picture was re-encoded or resized).
+    uint64_t ph = hash_bytes(rgb.data(), rgb.size(), 1469598103934665603ULL ^ (static_cast<uint64_t>(gh) << 32) ^ static_cast<uint64_t>(gw));
+    for (auto& ce : image_cache_) {
+        if (ce.pixel_hash == ph && ce.result.grid_h == gh && ce.result.grid_w == gw) {
+            out = ce.result;
+            ce.uri = data_uri;
+            ce.stamp = tick();
+            image_cache_hits_.fetch_add(1);
             return true;
         }
     }
     if (!ensure_loaded(err)) return false;
     std::vector<float> patches;
-    int gh = 0, gw = 0;
-    decode_and_preprocess_image(data_uri, patches, gh, gw, err);
-    if (gh <= 0 || gw <= 0 || patches.empty()) return false;
-
+    preprocess_rgb(rgb, gh, gw, patches);
+    auto record_time = [&]() {
+        last_encode_ms_.store(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count());
+        images_encoded_.fetch_add(1);
+    };
+    if (gh <= 0 || gw <= 0 || patches.empty()) { record_time(); return false; }
     const int np = gh * gw;
     const int d = kVisHidden;      // 1152
     const int inter = kVisIntermediate; // 4304
@@ -531,10 +585,12 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
     // Keep the weights loaded for the next image (no 488 MB disk read per request).
     // Store the result in the LRU cache so a chat history that repeats the same
     // image does not pay for the encoder again.
+    record_time();
     ImageCacheEntry ce;
     ce.uri = data_uri;
+    ce.pixel_hash = ph;
     ce.result = out;
-    ce.stamp = cache_tick_++;
+    ce.stamp = tick();
     if (image_cache_.size() >= kImageCacheMax) {
         auto oldest = std::min_element(image_cache_.begin(), image_cache_.end(),
                                       [](const ImageCacheEntry& a, const ImageCacheEntry& b) { return a.stamp < b.stamp; });

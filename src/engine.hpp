@@ -44,6 +44,8 @@ struct EngineConfig {
     // 96 matches the help text default and cuts demand-miss copies per decode token.
     int promote_per_token = 96;
     bool use_cuda_graphs = true;
+    // Number of recent prompt states kept for prefix reuse (each costs ~300 MB RAM).
+    int prompt_cache_slots = 3;
 };
 
 struct GenerateParams {
@@ -346,10 +348,16 @@ private:
     void reset_penalty_history(const std::vector<int>& prompt_ids, int n_prompt, const GenerateParams& params);
     void apply_sampling_penalties(const GenerateParams& params);
 
-    // Prefix state cache: snapshot of recurrent/KV state after prefill of the last prompt
-    std::vector<int> cached_prefix_ids_;
-    std::vector<uint8_t> cached_state_;
-    uint64_t cached_image_sig_ = 0; // image embeddings that cached_state_ was built with
+    // Prefix state cache: recent prompt states (KV/recurrent state after prompt prefill).
+    // More than one slot lets a user switch back to an earlier chat without a full re-prefill.
+    struct PromptStateCache {
+        std::vector<int> ids;
+        std::vector<uint8_t> state;
+        uint64_t image_sig = 0; // image embeddings this state was built with
+        uint64_t stamp = 0;     // last use, for eviction
+    };
+    std::vector<PromptStateCache> prompt_cache_;
+    uint64_t prompt_cache_tick_ = 1;
     std::vector<int> sys_prefix_ids_;
     std::vector<uint8_t> sys_prefix_state_;
 

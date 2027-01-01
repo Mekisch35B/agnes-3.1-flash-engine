@@ -1,0 +1,28 @@
+[Unit]
+Description=Agnes-3.1-Flash inference server
+After=network.target
+
+[Service]
+Type=simple
+User=agnes
+WorkingDirectory=/opt/agnes-3.1-flash-engine
+Environment=MODEL_DIR=/opt/models/Agnes3.1
+Environment=PACK_DIR=/opt/models/Agnes3.1-pack
+Environment=NGRAM_PATH=/opt/models/Agnes3.1-pack/ngram.bin
+Environment=HOST=127.0.0.1
+Environment=PORT=8080
+Environment=PROFILE=/opt/agnes-3.1-flash-engine/profiles/expert_profile.json
+# Optional: require an API key and limit waiting requests.
+# Environment=AGNES_API_KEY=change-me
+# Environment=AGNES_MAX_QUEUE=8
+ExecStart=/opt/agnes-3.1-flash-engine/build/agnes-server \
+  --model-dir ${MODEL_DIR} --pack-dir ${PACK_DIR} --ngram-path ${NGRAM_PATH} \
+  --host ${HOST} --port ${PORT} --profile ${PROFILE}
+Restart=on-failure
+RestartSec=5
+# Give the engine time to save the expert profile on shutdown.
+KillSignal=SIGTERM
+TimeoutStopSec=30
+
+[Install]
+WantedBy=multi-user.target

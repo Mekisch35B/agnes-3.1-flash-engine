@@ -381,6 +381,8 @@ inline constexpr const char* kWebUiHtml = R"AGNESHTML(<!DOCTYPE html>
 <script>
 let history = [];
 let pendingImage = null;
+const API_KEY = new URLSearchParams(location.search).get('api_key') || '';
+const AUTH_HDR = API_KEY ? {'Authorization': 'Bearer ' + API_KEY} : {};
 let busy = false;
 let abortCtl = null;
 const $ = id => document.getElementById(id);
@@ -464,7 +466,7 @@ async function send() {
   try {
     const resp = await fetch('/v1/chat/completions', {
       method: 'POST',
-      headers: {'Content-Type':'application/json'},
+      headers: {'Content-Type':'application/json', ...AUTH_HDR},
       signal: abortCtl.signal,
       body: JSON.stringify({
         model: 'agnes-3.1-flash',
@@ -592,26 +594,26 @@ function connectTelemetry() {
   } catch { setInterval(pollTelemetry, 1000); }
 }
 async function pollTelemetry() {
-  try { const r = await fetch('/api/telemetry'); updateTelemetry(await r.json()); } catch {}
+  try { const r = await fetch('/api/telemetry', {headers: AUTH_HDR}); updateTelemetry(await r.json()); } catch {}
 }
 connectTelemetry();
 
 async function setMtp(mode) {
-  await fetch('/api/control/mtp', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({mode})});
+  await fetch('/api/control/mtp', {method:'POST', headers:{'Content-Type':'application/json', ...AUTH_HDR}, body: JSON.stringify({mode})});
   pollTelemetry();
 }
 async function saveProfile() {
-  const r = await fetch('/api/profile/save', {method:'POST'});
+  const r = await fetch('/api/profile/save', {method:'POST', headers: AUTH_HDR});
   const j = await r.json();
   alert(j.ok ? 'Expert profile saved!' : ('Failed: ' + j.error));
 }
 async function resetProfile() {
   if (!confirm('Reset learned expert frequency profile?')) return;
-  await fetch('/api/profile/reset', {method:'POST'});
+  await fetch('/api/profile/reset', {method:'POST', headers: AUTH_HDR});
   pollTelemetry();
 }
 async function inspectProfile() {
-  const r = await fetch('/api/profile');
+  const r = await fetch('/api/profile', {headers: AUTH_HDR});
   const j = await r.json();
   $('modalTitle').textContent = 'Learned Expert Frequency Profile';
   $('modalBody').innerHTML = '<pre>' + esc(JSON.stringify(j, null, 2).slice(0, 12000)) + '</pre>';

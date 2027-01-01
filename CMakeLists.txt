@@ -46,6 +46,7 @@ target_link_libraries(agnes-pack PRIVATE Threads::Threads)
 add_library(agnes_core STATIC
     src/tokenizer.cpp
     src/chat_encoder.cpp
+    src/multimodal.cpp
     src/ngram_store.cpp
     src/residency.cpp
     src/kernels.cu
@@ -63,5 +64,7 @@ target_link_libraries(agnes-server PRIVATE agnes_core)
 # 4. Unit tests & microbenchmarks
 add_executable(agnes-tests src/tests.cpp)
 target_link_libraries(agnes-tests PRIVATE agnes_core)
+# Keep assert() active in release builds: the tests use it for all checks.
+target_compile_options(agnes-tests PRIVATE -UNDEBUG)
 
 install(TARGETS agnes-server agnes-pack agnes-tests RUNTIME DESTINATION bin)

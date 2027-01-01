@@ -62,8 +62,44 @@ All settings are optional. Use a command-line flag or an environment variable.
 | Expert profile | `--profile` | `PROFILE` (scripts) | `profiles/expert_profile.json` |
 | Disable MTP | `--no-mtp` | — | MTP on |
 | Disable CPU fallback | `--no-cpu-fallback` | — | CPU fallback on |
+| Prompt cache slots | `--prompt-cache-slots` | `AGNES_PROMPT_CACHE_SLOTS` | `3` |
+| API key (optional) | `--api-key` | `AGNES_API_KEY` | off |
+| Max waiting requests | `--max-queue` | `AGNES_MAX_QUEUE` | `8` |
+| Image detail cap (pixels) | — | `AGNES_VISION_MAX_PIXELS` | `147456` |
 
 Run `./build/agnes-server --help` for the full flag list.
+
+### Image detail and speed
+
+The image encoder resizes each image to at least 65,536 pixels and at most
+`AGNES_VISION_MAX_PIXELS` pixels (default 147,456, about 384x384). A higher cap keeps
+more detail (small text, fine objects) but costs more CPU time. Encoding time grows
+about linearly with pixel count: about 3 s at 147,456, 7.5 s at 262,144 (512x512) and
+28 s at 589,824 (768x768) on a 20-thread CPU. The model file allows much larger
+images; raise the cap only if you need the detail.
+
+Encoded images are cached in memory (16 entries). The same image in a chat history
+is free after the first turn, also when it arrives in a different base64 wrapper with
+the same pixels. The vision weights (about 490 MB) stay in RAM after the first image.
+Use `POST /api/control/vision` with `{"unload":true}` to free them, or
+`{"clear_cache":true}` to drop cached embeddings.
+
+### API key and request limit
+
+If `AGNES_API_KEY` (or `--api-key`) is set, all endpoints except `/`, `/index.html`
+and the health checks need the key. Send it as `Authorization: Bearer KEY`, as
+`x-api-key: KEY`, or as `?api_key=KEY`. For the WebUI, open
+`http://127.0.0.1:8080/?api_key=KEY`.
+
+The engine runs one generation at a time. Up to `AGNES_MAX_QUEUE` requests (default 8)
+may wait or run; more get `503 server busy`. A streaming client that disconnects stops
+its generation early so the next request does not wait for it.
+
+### Run as a service
+
+`deploy/agnes-server.service` is an example systemd unit. Edit the paths and user,
+then copy it to `/etc/systemd/system/`, run `systemctl daemon-reload` and
+`systemctl enable --now agnes-server`.
 
 ### Portable build
 
@@ -104,7 +140,7 @@ cmake --build build -j"$(nproc)"
   - Predictively prefetches likely next-layer experts onto a dedicated non-blocking CUDA copy stream (`copy_stream`).
   - Adaptive MTP speculative decoding gating scales draft length based on rolling token acceptance rate.
   - Persists learned expert frequency profiles under `./profiles/expert_profile.json` for instant warm start.
-- **On-Demand 27-Layer Vision Encoder:** Loaded only when images arrive so pure text decode keeps full VRAM budget for MoE experts.
+- **On-Demand 27-Layer Vision Encoder:** Loaded only when images arrive so pure text decode keeps full VRAM budget for MoE experts. It runs on the CPU with AVX2/FMA, caches encoded images, and stays in RAM after the first image (unload with `/api/control/vision`).
 
 ## Endpoints (`127.0.0.1:8080`)
 - **WebUI:** `GET /`
@@ -112,7 +148,7 @@ cmake --build build -j"$(nproc)"
 - **Anthropic:** `POST /v1/messages`
 - **Responses:** `POST /v1/responses`
 - **Strata-parity ops:** `GET /health`, `/healthz`, `/ready`, `/readyz`, `/api/info`, `/v1/status`, `/metrics`, `/api/telemetry`, `/api/telemetry/stream`
-- **Controls:** `POST /api/control/mtp`, `GET /api/profile`, `POST /api/profile/save`, `POST /api/profile/reset`
+- **Controls:** `POST /api/control/mtp`, `POST /api/control/vision`, `GET /api/profile`, `POST /api/profile/save`, `POST /api/profile/reset`
 
 ## License
 

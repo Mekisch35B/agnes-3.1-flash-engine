@@ -53,8 +53,8 @@ All settings are optional. Use a command-line flag or an environment variable.
 
 | Setting | Flag | Environment variable | Default |
 | --- | --- | --- | --- |
-| Model folder | `--model-dir` | `AGNES_MODEL_DIR` | `models/Agnes3.1` (scripts only) |
-| Pack folder | `--pack-dir` | `AGNES_PACK_DIR` | `models/Agnes3.1-pack` (scripts only) |
+| Model folder | `--model-dir` | `AGNES_MODEL_DIR` | `/mnt/Daten/Agnes3.1` (scripts only) |
+| Pack folder | `--pack-dir` | `AGNES_PACK_DIR` | `/mnt/Daten/Agnes3.1-pack` (scripts only) |
 | Listen address | `--host` | `HOST` (scripts) | `127.0.0.1` |
 | Port | `--port` | `PORT` (scripts) | `8080` |
 | Max context | `--max-ctx` | — | `8192` |
@@ -107,6 +107,15 @@ while DeltaNet/QSA state updates stay in token order. Set `--prefill-chunk N`
 (`AGNES_PREFILL_CHUNK`, range 1..8) to change the chunk size. `N=1` or
 `AGNES_BATCH_PREFILL=0` turns batching off for A/B tests. Image prompts and MTP still use
 the token-by-token path.
+
+### Reply limits and thinking budget
+
+The WebUI defaults to 8192 max tokens (the full remaining 8192-token context) and shows a
+warning if a reply stops at the token limit. The default thinking budget depends on
+reasoning effort (`low` 512, `medium` 1024, `high` 2048, `xhigh` 4096 tokens). Requests
+can override it with `reasoning_budget` or `max_thinking_tokens` (`-1` = no cap). The
+engine always leaves room for the answer. A small fixed cap (the old 256 tokens) cut
+xhigh thinking mid-sentence and produced weak or incomplete code.
 
 ### JSON mode
 

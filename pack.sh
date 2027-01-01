@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-MODEL_DIR="${MODEL_DIR:-$ROOT/models/Agnes3.1}"
-PACK_DIR="${PACK_DIR:-$ROOT/models/Agnes3.1-pack}"
+MODEL_DIR="${MODEL_DIR:-/mnt/Daten/Agnes3.1}"
+PACK_DIR="${PACK_DIR:-/mnt/Daten/Agnes3.1-pack}"
 THREADS="${THREADS:-$(nproc 2>/dev/null || echo 8)}"
 
 if [[ ! -d "$MODEL_DIR" ]]; then

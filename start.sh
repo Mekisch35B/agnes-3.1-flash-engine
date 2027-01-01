@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
-MODEL_DIR="${MODEL_DIR:-$ROOT/models/Agnes3.1}"
-PACK_DIR="${PACK_DIR:-$ROOT/models/Agnes3.1-pack}"
+MODEL_DIR="${MODEL_DIR:-/mnt/Daten/Agnes3.1}"
+PACK_DIR="${PACK_DIR:-/mnt/Daten/Agnes3.1-pack}"
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8080}"
 PROFILE="${PROFILE:-$ROOT/profiles/expert_profile.json}"

@@ -13,11 +13,13 @@
 #include "vision.hpp"
 
 #include <atomic>
+#include <condition_variable>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <functional>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -382,6 +384,55 @@ private:
     std::vector<float> cpu_parts_;          // [8 * kHiddenSize] scratch for CPU experts
     std::vector<std::vector<uint8_t>> cpu_expert_tmp_; // fallback buffers for SSD-backed experts
     std::vector<uint8_t> ssd_fallback_buf_;            // reusable buffer for GPU SSD demand miss
+    uint32_t cpu_frac_rr_ = 0;
+    uint32_t cpu_frac_rr_b_ = 0;
+
+    // Persistent helper thread for overlapping PLE n-gram lookup with layer 0
+    std::thread ple_thread_;
+    std::mutex ple_mu_;
+    std::condition_variable ple_cv_;
+    std::condition_variable ple_done_cv_;
+    bool ple_stop_ = false;
+    bool ple_busy_ = false;
+    int ple_p2_ = 0;
+    int ple_p1_ = 0;
+    int ple_curr_ = 0;
+    void start_ple_worker();
+    void stop_ple_worker();
+    void dispatch_ple_lookup(int prev2_id, int prev1_id, int curr_id);
+    void wait_ple_lookup();
+
+    // Cached pointers for MTP draft layer (avoids ~25 hash lookups per draft token)
+    struct MtpWeights {
+        const float* pre_fc_norm_embed = nullptr;
+        const float* pre_fc_norm_hidden = nullptr;
+        const float* mix_hc_norm = nullptr;
+        const BlockQ8_0* mix_hc_down = nullptr;
+        const BlockQ8_0* mix_hc_up = nullptr;
+        const BlockQ8_0* fc_embed = nullptr;
+        const BlockQ8_0* fc_hidden = nullptr;
+        const float* attn_hc_norm = nullptr;
+        const BlockQ8_0* attn_hc_down = nullptr;
+        const BlockQ8_0* attn_hc_up = nullptr;
+        const float* attn_hc_inject = nullptr;
+        const BlockQ8_0* q_proj = nullptr;
+        const BlockQ8_0* k_proj = nullptr;
+        const BlockQ8_0* v_proj = nullptr;
+        const float* q_norm = nullptr;
+        const float* k_norm = nullptr;
+        const BlockQ8_0* o_proj = nullptr;
+        const float* mlp_hc_norm = nullptr;
+        const BlockQ8_0* mlp_hc_down = nullptr;
+        const BlockQ8_0* mlp_hc_up = nullptr;
+        const float* mlp_hc_inject = nullptr;
+        const float* router = nullptr;
+        const BlockQ8_0* sh_gate = nullptr;
+        const BlockQ8_0* sh_up = nullptr;
+        const BlockQ8_0* sh_down = nullptr;
+        const float* sh_sg = nullptr;
+    };
+    MtpWeights mtp_w_{};
+    void build_mtp_weight_cache();
     int* h_topk_idx_ = nullptr;    // pinned host top-k indices
     float* h_topk_w_ = nullptr;    // pinned host top-k weights
     float* d_cpu_out_ = nullptr;   // device buffer [kHiddenSize] for CPU expert output

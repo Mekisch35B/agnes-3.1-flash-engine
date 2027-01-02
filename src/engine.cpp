@@ -188,8 +188,91 @@ AgnesEngine::~AgnesEngine() {
     shutdown();
 }
 
+void AgnesEngine::start_ple_worker() {
+    if (ple_thread_.joinable()) return;
+    ple_stop_ = false;
+    ple_busy_ = false;
+    ple_thread_ = std::thread([this]() {
+        for (;;) {
+            int p2 = 0, p1 = 0, curr = 0;
+            {
+                std::unique_lock<std::mutex> lk(ple_mu_);
+                ple_cv_.wait(lk, [this] { return ple_stop_ || ple_busy_; });
+                if (ple_stop_ && !ple_busy_) return;
+                p2 = ple_p2_; p1 = ple_p1_; curr = ple_curr_;
+            }
+            ngram_.lookup_token(p2, p1, curr, h_ple_buf_);
+            {
+                std::lock_guard<std::mutex> lk(ple_mu_);
+                ple_busy_ = false;
+            }
+            ple_done_cv_.notify_one();
+        }
+    });
+}
+
+void AgnesEngine::stop_ple_worker() {
+    if (!ple_thread_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(ple_mu_);
+        ple_stop_ = true;
+    }
+    ple_cv_.notify_all();
+    ple_thread_.join();
+    ple_stop_ = false;
+    ple_busy_ = false;
+}
+
+void AgnesEngine::dispatch_ple_lookup(int prev2_id, int prev1_id, int curr_id) {
+    if (!ple_thread_.joinable()) start_ple_worker();
+    {
+        std::lock_guard<std::mutex> lk(ple_mu_);
+        ple_p2_ = prev2_id;
+        ple_p1_ = prev1_id;
+        ple_curr_ = curr_id;
+        ple_busy_ = true;
+    }
+    ple_cv_.notify_one();
+}
+
+void AgnesEngine::wait_ple_lookup() {
+    std::unique_lock<std::mutex> lk(ple_mu_);
+    ple_done_cv_.wait(lk, [this] { return !ple_busy_; });
+}
+
+void AgnesEngine::build_mtp_weight_cache() {
+    const std::string pfx = "mtp.layers.0.";
+    mtp_w_.pre_fc_norm_embed = tf32("mtp.pre_fc_norm_embedding.weight", true);
+    mtp_w_.pre_fc_norm_hidden = tf32("mtp.pre_fc_norm_hidden.weight", true);
+    mtp_w_.mix_hc_norm = tf32("mtp.hyper_connection_mixer.hc_norm.weight", true);
+    mtp_w_.mix_hc_down = tq8("mtp.hyper_connection_mixer.input_mix_weight_down.weight", true);
+    mtp_w_.mix_hc_up = tq8("mtp.hyper_connection_mixer.input_mix_weight_up.weight", true);
+    mtp_w_.fc_embed = tq8("mtp.fc_embedding.weight", true);
+    mtp_w_.fc_hidden = tq8("mtp.fc_hidden.weight", true);
+    mtp_w_.attn_hc_norm = tf32(pfx + "attn_hyper_connection.hc_norm.weight", true);
+    mtp_w_.attn_hc_down = tq8(pfx + "attn_hyper_connection.input_mix_weight_down.weight", true);
+    mtp_w_.attn_hc_up = tq8(pfx + "attn_hyper_connection.input_mix_weight_up.weight", true);
+    mtp_w_.attn_hc_inject = tf32(pfx + "attn_hyper_connection.block_inject_weight.weight", true);
+    mtp_w_.q_proj = tq8(pfx + "self_attn.q_proj.weight", true);
+    mtp_w_.k_proj = tq8(pfx + "self_attn.k_proj.weight", true);
+    mtp_w_.v_proj = tq8(pfx + "self_attn.v_proj.weight", true);
+    mtp_w_.q_norm = tf32(pfx + "self_attn.q_norm.weight", true);
+    mtp_w_.k_norm = tf32(pfx + "self_attn.k_norm.weight", true);
+    mtp_w_.o_proj = tq8(pfx + "self_attn.o_proj.weight", true);
+    mtp_w_.mlp_hc_norm = tf32(pfx + "mlp_hyper_connection.hc_norm.weight", true);
+    mtp_w_.mlp_hc_down = tq8(pfx + "mlp_hyper_connection.input_mix_weight_down.weight", true);
+    mtp_w_.mlp_hc_up = tq8(pfx + "mlp_hyper_connection.input_mix_weight_up.weight", true);
+    mtp_w_.mlp_hc_inject = tf32(pfx + "mlp_hyper_connection.block_inject_weight.weight", true);
+    mtp_w_.router = tf32(pfx + "mlp.gate.weight", true);
+    mtp_w_.sh_gate = tq8(pfx + "mlp.shared_expert.gate_proj.weight", true);
+    mtp_w_.sh_up = tq8(pfx + "mlp.shared_expert.up_proj.weight", true);
+    mtp_w_.sh_down = tq8(pfx + "mlp.shared_expert.down_proj.weight", true);
+    mtp_w_.sh_sg = tf32(pfx + "mlp.shared_expert_gate.weight", true);
+}
+
 void AgnesEngine::shutdown() {
     ready_.store(false);
+    stop_ple_worker();
     if (compute_stream_) { cudaStreamSynchronize(compute_stream_); cudaStreamDestroy(compute_stream_); compute_stream_ = nullptr; }
     if (copy_stream_) { cudaStreamSynchronize(copy_stream_); cudaStreamDestroy(copy_stream_); copy_stream_ = nullptr; }
 
@@ -970,6 +1053,7 @@ bool AgnesEngine::load(const EngineConfig& cfg, std::string* err) {
 
     std::string mtp_err;
     if (cfg_.enable_mtp && load_dense_blob(cfg_.pack_dir + "/mtp_dense.bin", true, &mtp_err)) {
+        build_mtp_weight_cache();
         has_mtp_ = true;
     } else {
         has_mtp_ = false;
@@ -1349,11 +1433,10 @@ void AgnesEngine::forward_token(
     // Start the PLE n-gram SSD lookup early on a helper thread so its latency
     // overlaps with embedding and layer 0 instead of stalling layer 1.
     static const bool skip_ngram = (std::getenv("AGNES_SKIP_NGRAM") != nullptr);
-    std::thread ple_lookup_th;
+    bool ple_dispatched = false;
     if (ngram_.is_open() && !skip_ngram) {
-        ple_lookup_th = std::thread([this, prev2_id, prev1_id, curr_id] {
-            ngram_.lookup_token(prev2_id, prev1_id, curr_id, h_ple_buf_);
-        });
+        dispatch_ple_lookup(prev2_id, prev1_id, curr_id);
+        ple_dispatched = true;
     }
     // At the first decode step the compute stream is idle (sample_token synced it), so we can
     // promote last token's routed experts into VRAM on copy_stream while this token computes.
@@ -1380,7 +1463,7 @@ void AgnesEngine::forward_token(
 
         // Optional PLE injection at logical layer 1 (layer_id == 2)
         if (l == kPleLayerIdx) {
-            if (ple_lookup_th.joinable()) ple_lookup_th.join();
+            if (ple_dispatched) wait_ple_lookup();
             else if (skip_ngram) std::memset(h_ple_buf_, 0, kPleEmbedDim * sizeof(float));
             else ngram_.lookup_token(prev2_id, prev1_id, curr_id, h_ple_buf_);
             cu::check_cuda(cudaMemcpyAsync(d_ple_in_, h_ple_buf_, kPleEmbedDim * sizeof(float), cudaMemcpyHostToDevice, s), "copy ple");
@@ -1522,7 +1605,6 @@ void AgnesEngine::forward_token(
         // plus an optional share of RAM-resident misses to spread load off the PCIe link.
         uint8_t is_cpu[kNumExpertsPerTok] = {};
         int n_cpu = 0;
-        static uint32_t cpu_frac_rr = 0;
         for (int k = 0; k < kNumExpertsPerTok; ++k) {
             int e = h_idx[k];
             if (e < 0 || e >= kNumExperts) continue;
@@ -1537,8 +1619,8 @@ void AgnesEngine::forward_token(
                 if (phys >= h_experts_cached_slots_) {
                     use_cpu = true;
                 } else if (cfg_.cpu_fallback_frac_pct > 0) {
-                    cpu_frac_rr++;
-                    use_cpu = static_cast<int>(cpu_frac_rr % 100u) < cfg_.cpu_fallback_frac_pct;
+                    cpu_frac_rr_++;
+                    use_cpu = static_cast<int>(cpu_frac_rr_ % 100u) < cfg_.cpu_fallback_frac_pct;
                 }
             }
             if (use_cpu) { is_cpu[k] = 1; n_cpu++; }
@@ -1721,35 +1803,33 @@ int AgnesEngine::mtp_draft_token(int prev_tok_id, int seq_pos) {
     cudaStream_t s = compute_stream_;
 
     embed_token_to_gpu(prev_tok_id, d_mtp_e_);
-    cu::rmsnorm_1plus_grouped(d_mtp_e_, tf32("mtp.pre_fc_norm_embedding.weight", true), d_mtp_e_, kHiddenSize, kHiddenSize, kRmsNormEps, s);
-    cu::rmsnorm_1plus_grouped(d_h_, tf32("mtp.pre_fc_norm_hidden.weight", true), d_mtp_h_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+    cu::rmsnorm_1plus_grouped(d_mtp_e_, mtp_w_.pre_fc_norm_embed, d_mtp_e_, kHiddenSize, kHiddenSize, kRmsNormEps, s);
+    cu::rmsnorm_1plus_grouped(d_h_, mtp_w_.pre_fc_norm_hidden, d_mtp_h_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
 
     // Mix 4-stream hidden -> [2048] via mtp.hyper_connection_mixer
-    cu::rmsnorm_1plus_grouped(d_mtp_h_, tf32("mtp.hyper_connection_mixer.hc_norm.weight", true), d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
-    cu::q8_0_gemv(tq8("mtp.hyper_connection_mixer.input_mix_weight_down.weight", true), d_h_norm_, d_hc_down_, kHcLowRank, kHcHiddenSize, s);
+    cu::rmsnorm_1plus_grouped(d_mtp_h_, mtp_w_.mix_hc_norm, d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+    cu::q8_0_gemv(mtp_w_.mix_hc_down, d_h_norm_, d_hc_down_, kHcLowRank, kHcHiddenSize, s);
     cu::silu_div_f32(d_hc_down_, kHcLowRank, static_cast<float>(kHcCount), s);
-    cu::q8_0_gemv(tq8("mtp.hyper_connection_mixer.input_mix_weight_up.weight", true), d_hc_down_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
+    cu::q8_0_gemv(mtp_w_.mix_hc_up, d_hc_down_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
     cu::hc_mix_input(d_h_norm_, d_hc_up_, d_mtp_mix_, kHcCount, kHiddenSize, s);
 
-    cu::q8_0_gemv(tq8("mtp.fc_embedding.weight", true), d_mtp_e_, d_mtp_x_, kHiddenSize, kHiddenSize, s);
-    cu::q8_0_gemv_add(tq8("mtp.fc_hidden.weight", true), d_mtp_mix_, d_mtp_x_, kHiddenSize, kHiddenSize, 1.0f, s);
+    cu::q8_0_gemv(mtp_w_.fc_embed, d_mtp_e_, d_mtp_x_, kHiddenSize, kHiddenSize, s);
+    cu::q8_0_gemv_add(mtp_w_.fc_hidden, d_mtp_mix_, d_mtp_x_, kHiddenSize, kHiddenSize, 1.0f, s);
     cu::repeat_streams_f32(d_mtp_x_, d_mtp_h_, kHcCount, kHiddenSize, s);
 
-    std::string pfx = "mtp.layers.0.";
-    cu::rmsnorm_1plus_grouped(d_mtp_h_, tf32(pfx + "attn_hyper_connection.hc_norm.weight", true), d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
-    cu::q8_0_gemv(tq8(pfx + "attn_hyper_connection.input_mix_weight_down.weight", true), d_h_norm_, d_hc_down_, kHcLowRank, kHcHiddenSize, s);
+    cu::rmsnorm_1plus_grouped(d_mtp_h_, mtp_w_.attn_hc_norm, d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+    cu::q8_0_gemv(mtp_w_.attn_hc_down, d_h_norm_, d_hc_down_, kHcLowRank, kHcHiddenSize, s);
     cu::silu_div_f32(d_hc_down_, kHcLowRank, static_cast<float>(kHcCount), s);
-    cu::q8_0_gemv(tq8(pfx + "attn_hyper_connection.input_mix_weight_up.weight", true), d_hc_down_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
+    cu::q8_0_gemv(mtp_w_.attn_hc_up, d_hc_down_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
     cu::hc_mix_input(d_h_norm_, d_hc_up_, d_x_, kHcCount, kHiddenSize, s);
-    cu::f32_gemv(tf32(pfx + "attn_hyper_connection.block_inject_weight.weight", true), d_h_norm_, d_hc_inj_, kHcCount, kHcHiddenSize, s);
+    cu::f32_gemv(mtp_w_.attn_hc_inject, d_h_norm_, d_hc_inj_, kHcCount, kHcHiddenSize, s);
 
-    cu::q8_0_gemv(tq8(pfx + "self_attn.q_proj.weight", true), d_x_, d_attn_q_, kAttnQDim * 2, kHiddenSize, s);
-    cu::q8_0_gemv(tq8(pfx + "self_attn.k_proj.weight", true), d_x_, d_attn_k_, kAttnKVDim, kHiddenSize, s);
-    cu::q8_0_gemv(tq8(pfx + "self_attn.v_proj.weight", true), d_x_, d_attn_v_, kAttnKVDim, kHiddenSize, s);
-    const float* mtp_q_norm_w = tf32(pfx + "self_attn.q_norm.weight", true);
-    cu::q_head_norm_rope_gate(d_attn_q_, mtp_q_norm_w, d_conv_out_, d_z_, kAttnNumQHeads,
+    cu::q8_0_gemv(mtp_w_.q_proj, d_x_, d_attn_q_, kAttnQDim * 2, kHiddenSize, s);
+    cu::q8_0_gemv(mtp_w_.k_proj, d_x_, d_attn_k_, kAttnKVDim, kHiddenSize, s);
+    cu::q8_0_gemv(mtp_w_.v_proj, d_x_, d_attn_v_, kAttnKVDim, kHiddenSize, s);
+    cu::q_head_norm_rope_gate(d_attn_q_, mtp_w_.q_norm, d_conv_out_, d_z_, kAttnNumQHeads,
                               kAttnHeadDim, kAttnRotaryDim, seq_pos, seq_pos, seq_pos, kRopeTheta, kRmsNormEps, s);
-    cu::rmsnorm_1plus_grouped(d_attn_k_, tf32(pfx + "self_attn.k_norm.weight", true), d_attn_k_, kAttnKVDim, kAttnHeadDim, kRmsNormEps, s);
+    cu::rmsnorm_1plus_grouped(d_attn_k_, mtp_w_.k_norm, d_attn_k_, kAttnKVDim, kAttnHeadDim, kRmsNormEps, s);
     cu::apply_partial_mrope(d_attn_k_, kAttnNumKVHeads, kAttnHeadDim, kAttnRotaryDim, seq_pos, seq_pos, seq_pos, kRopeTheta, s);
     // Store MTP K/V contiguously in the MTP cache so attention only reads slots
     // written during this request (the MTP cache is not filled during prefill).
@@ -1757,24 +1837,24 @@ int AgnesEngine::mtp_draft_token(int prev_tok_id, int seq_pos) {
     cu::kv_store_fp16(d_attn_k_, d_attn_v_, d_mtp_k_cache_, d_mtp_v_cache_, mtp_kv_len_, kAttnNumKVHeads, kAttnHeadDim, cfg_.max_ctx, s);
     cu::dense_gqa_decode_attn(d_conv_out_, d_z_, d_mtp_k_cache_, d_mtp_v_cache_, mtp_kv_len_ + 1, kAttnNumQHeads, kAttnNumKVHeads, kAttnHeadDim, cfg_.max_ctx, d_attn_out_, s);
     mtp_kv_len_++;
-    cu::q8_0_gemv(tq8(pfx + "self_attn.o_proj.weight", true), d_attn_out_, d_block_out_, kHiddenSize, kAttnQDim, s);
+    cu::q8_0_gemv(mtp_w_.o_proj, d_attn_out_, d_block_out_, kHiddenSize, kAttnQDim, s);
     cu::hc_inject_residual(d_mtp_h_, d_block_out_, d_hc_inj_, d_mtp_h_, kHcCount, kHiddenSize, s);
 
     // MTP MoE
-    cu::rmsnorm_1plus_grouped(d_mtp_h_, tf32(pfx + "mlp_hyper_connection.hc_norm.weight", true), d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
-    cu::q8_0_gemv(tq8(pfx + "mlp_hyper_connection.input_mix_weight_down.weight", true), d_h_norm_, d_hc_down_, kHcLowRank, kHcHiddenSize, s);
+    cu::rmsnorm_1plus_grouped(d_mtp_h_, mtp_w_.mlp_hc_norm, d_h_norm_, kHcHiddenSize, kHiddenSize, kRmsNormEps, s);
+    cu::q8_0_gemv(mtp_w_.mlp_hc_down, d_h_norm_, d_hc_down_, kHcLowRank, kHcHiddenSize, s);
     cu::silu_div_f32(d_hc_down_, kHcLowRank, static_cast<float>(kHcCount), s);
-    cu::q8_0_gemv(tq8(pfx + "mlp_hyper_connection.input_mix_weight_up.weight", true), d_hc_down_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
+    cu::q8_0_gemv(mtp_w_.mlp_hc_up, d_hc_down_, d_hc_up_, kHcHiddenSize, kHcLowRank, s);
     cu::hc_mix_input(d_h_norm_, d_hc_up_, d_x_, kHcCount, kHiddenSize, s);
-    cu::f32_gemv(tf32(pfx + "mlp_hyper_connection.block_inject_weight.weight", true), d_h_norm_, d_hc_inj_, kHcCount, kHcHiddenSize, s);
+    cu::f32_gemv(mtp_w_.mlp_hc_inject, d_h_norm_, d_hc_inj_, kHcCount, kHcHiddenSize, s);
 
-    cu::f32_gemv(tf32(pfx + "mlp.gate.weight", true), d_x_, d_router_logits_, kNumExperts, kHiddenSize, s);
+    cu::f32_gemv(mtp_w_.router, d_x_, d_router_logits_, kNumExperts, kHiddenSize, s);
     cu::router_softmax_topk(d_router_logits_, kNumExperts, kNumExpertsPerTok, d_topk_idx_, d_topk_w_, s);
-    cu::q8_0_gemv(tq8(pfx + "mlp.shared_expert.gate_proj.weight", true), d_x_, d_sh_gate_, kSharedIntermediate, kHiddenSize, s);
-    cu::q8_0_gemv(tq8(pfx + "mlp.shared_expert.up_proj.weight", true), d_x_, d_sh_up_, kSharedIntermediate, kHiddenSize, s);
+    cu::q8_0_gemv(mtp_w_.sh_gate, d_x_, d_sh_gate_, kSharedIntermediate, kHiddenSize, s);
+    cu::q8_0_gemv(mtp_w_.sh_up, d_x_, d_sh_up_, kSharedIntermediate, kHiddenSize, s);
     cu::silu_mul_f32(d_sh_gate_, d_sh_up_, d_sh_gate_, kSharedIntermediate, s);
-    cu::q8_0_gemv(tq8(pfx + "mlp.shared_expert.down_proj.weight", true), d_sh_gate_, d_sh_out_, kHiddenSize, kSharedIntermediate, s);
-    cu::f32_gemv(tf32(pfx + "mlp.shared_expert_gate.weight", true), d_x_, d_sh_sg_, 1, kHiddenSize, s);
+    cu::q8_0_gemv(mtp_w_.sh_down, d_sh_gate_, d_sh_out_, kHiddenSize, kSharedIntermediate, s);
+    cu::f32_gemv(mtp_w_.sh_sg, d_x_, d_sh_sg_, 1, kHiddenSize, s);
     cu::sigmoid_scalar_mul_f32(d_sh_sg_, d_sh_out_, kHiddenSize, s);
     cudaMemcpyAsync(d_moe_out_, d_sh_out_, kHiddenSize * sizeof(float), cudaMemcpyDeviceToDevice, s);
 
@@ -1797,7 +1877,7 @@ int AgnesEngine::mtp_draft_token(int prev_tok_id, int seq_pos) {
     cu::hc_inject_residual(d_mtp_h_, d_moe_out_, d_hc_inj_, d_mtp_h_, kHcCount, kHiddenSize, s);
 
     // Project MTP output stream 0 -> lm_head -> argmax
-    cu::q8_0_gemv(tq8("lm_head.weight"), d_mtp_h_, d_logits_, kVocabSize, kHiddenSize, s);
+    cu::q8_0_gemv(lm_head_, d_mtp_h_, d_logits_, kVocabSize, kHiddenSize, s);
     cu::argmax_f32(d_logits_, kVocabSize, d_argmax_, s);
     int draft = 0;
     cudaMemcpyAsync(&draft, d_argmax_, sizeof(int), cudaMemcpyDeviceToHost, s);
@@ -1928,17 +2008,30 @@ int AgnesEngine::sample_token(const GenerateParams& params, uint64_t& rng_state)
     apply_sampling_penalties(params);
     if (params.json_mode) {
         const JsonGrammar base = json_grammar_;
+        // Precompute valid first bytes in O(1) so we skip copying JsonGrammar for
+        // tokens whose leading byte cannot possibly advance the current parser state.
+        uint8_t first_ok[256] = {};
+        for (int b = 0; b < 256; ++b) {
+            char ch = static_cast<char>(b);
+            JsonGrammar tmp = base;
+            if (tmp.feed(&ch, 1)) first_ok[b] = 1;
+        }
+        const bool can_end_now = base.can_end();
         if (grammar_mask_.size() != static_cast<size_t>(kVocabSize)) grammar_mask_.assign(kVocabSize, 0);
         int allowed = 0;
         for (int i = 0; i < kVocabSize; ++i) {
             uint8_t ok = 0;
             if (tokenizer_.is_special(i)) {
-                if ((i == kTokImEnd || i == kTokEndOfText) && base.can_end()) ok = 1;
+                if ((i == kTokImEnd || i == kTokEndOfText) && can_end_now) ok = 1;
             } else {
                 const std::string& s = tokenizer_.token_bytes(i);
-                if (!s.empty()) {
-                    JsonGrammar tmp = base;
-                    if (tmp.feed(s.data(), s.size())) ok = 1;
+                if (!s.empty() && first_ok[static_cast<unsigned char>(s[0])]) {
+                    if (s.size() == 1) {
+                        ok = 1;
+                    } else {
+                        JsonGrammar tmp = base;
+                        if (tmp.feed(s.data(), s.size())) ok = 1;
+                    }
                 }
             }
             grammar_mask_[static_cast<size_t>(i)] = ok;
@@ -2220,7 +2313,6 @@ void AgnesEngine::prefill_batch(const std::vector<int>& prompt_ids, int start, i
         std::vector<std::vector<std::pair<int, float>>> u_pairs;
         struct CpuAssign { int t; int e; float w; };
         std::vector<CpuAssign> cpu_assign;
-        static uint32_t cpu_frac_rr_b = 0;
         for (int t = 0; t < T; ++t) {
             for (int k = 0; k < kNumExpertsPerTok; ++k) {
                 int ai = t * kNumExpertsPerTok + k;
@@ -2237,8 +2329,8 @@ void AgnesEngine::prefill_batch(const std::vector<int>& prompt_ids, int start, i
                 if (!resident && !staged && cfg_.cpu_fallback) {
                     if (phys >= h_experts_cached_slots_) use_cpu = true;
                     else if (cfg_.cpu_fallback_frac_pct > 0) {
-                        cpu_frac_rr_b++;
-                        use_cpu = static_cast<int>(cpu_frac_rr_b % 100u) < cfg_.cpu_fallback_frac_pct;
+                        cpu_frac_rr_b_++;
+                        use_cpu = static_cast<int>(cpu_frac_rr_b_ % 100u) < cfg_.cpu_fallback_frac_pct;
                     }
                 }
                 if (use_cpu) {

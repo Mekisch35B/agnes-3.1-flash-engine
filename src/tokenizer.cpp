@@ -287,11 +287,7 @@ void AgnesTokenizer::bpe_encode_piece(const char* s, size_t n, std::vector<int>&
             return;
         }
     }
-    if (n == 1) {
-        auto it = bytes_to_rank_.find(std::string(s, 1));
-        if (it != bytes_to_rank_.end()) out.push_back(it->second);
-        return;
-    }
+    if (n == 1) return;
 
     // Standard byte-level tiktoken BPE merging (rank order)
     std::vector<size_t> parts;

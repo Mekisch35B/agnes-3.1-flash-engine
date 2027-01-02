@@ -292,9 +292,20 @@ All findings below were identified via static audit and verified via compilation
 
 ### Open items (not modified in this pass)
 
-- `src/engine.cpp` (`forward_token`): spawns a fresh `std::thread ple_lookup_th` per token to overlap `ngram_.lookup_token()` with layer 0. A persistent 1-thread helper would avoid per-token OS thread creation overhead while keeping the overlap.
-- `src/engine.cpp` (`sample_token`, `json_mode`): scans and copies `JsonGrammar` for all 248,320 vocab tokens on CPU each step; precomputing/caching token transitions or pruning invalid prefixes would speed up constrained decoding.
-- `src/engine.cpp` (`mtp_draft_token`): performs repeated `unordered_map` string lookups per draft token (including `lm_head.weight` instead of cached `lm_head_`).
-- `src/engine.cpp` (`cpu_frac_rr` / `cpu_frac_rr_b`): function-local `static uint32_t` counters could be moved to class members for cleaner multi-instance hygiene.
-- `src/tokenizer.cpp`: unreachable/redundant single-byte lookup after the `n <= 64` fast path in `bpe_encode_piece()`.
 - `src/tests.cpp`: leftover `build/probe.cpp` / `build/probe` debug artifacts are outside `src/`.
+
+## Round 5 improvements (latency, caching, & hygiene — pushed Round 4 as `4c5a4de`)
+
+- **Persistent PLE lookup helper thread** (`src/engine.hpp`, `src/engine.cpp`):
+  - Replaced per-token `std::thread` spawn/join in `forward_token()` with a persistent worker (`start_ple_worker()`, `dispatch_ple_lookup()`, `wait_ple_lookup()`, `stop_ple_worker()`), preserving full overlap between layer 0 compute and the SSD n-gram lookup while eliminating OS thread creation overhead every token.
+- **Cached MTP draft-layer weight pointers** (`src/engine.hpp`, `src/engine.cpp`):
+  - Added `MtpWeights` struct populated once in `build_mtp_weight_cache()` after loading `mtp_dense.bin`, eliminating ~25 `std::unordered_map<std::string, ...>` lookups and string concatenations per draft token in `mtp_draft_token()`. Reused cached `lm_head_`.
+- **O(1) first-byte pre-filter for `json_mode`** (`src/engine.cpp`):
+  - In `sample_token()`, precomputes `uint8_t first_ok[256]` once per constrained step and caches `base.can_end()`. Tokens whose leading byte cannot advance `JsonGrammar` are skipped in O(1) without copying `JsonGrammar` or calling `feed()`. Single-byte tokens with `first_ok[b] == 1` are accepted immediately without a second `feed()`.
+- **Multi-instance hygiene & dead-branch cleanup** (`src/engine.hpp`, `src/engine.cpp`, `src/tokenizer.cpp`):
+  - Moved function-local `static uint32_t cpu_frac_rr` / `cpu_frac_rr_b` counters into `AgnesEngine` member variables.
+  - Removed the redundant single-byte `bytes_to_rank_` lookup in `AgnesTokenizer::bpe_encode_piece()`.
+
+**Verification:**
+- `cmake --build build -j"$(nproc)"` compiled all targets (`agnes-pack`, `agnes-server`, `agnes-tests`) cleanly with zero warnings.
+- `./build/agnes-tests`: all CPU/synthetic tests passed (`layer_mapping`, `quant_quality`, `residency_and_mtp`, `image_positions`, `image_decode`, `expert_reader`, `ngram_eos_shift`). The synthetic GPU `Batched quantized GEMV` self-test could not allocate a CUDA context because another process on the host currently occupies `11808 / 12282 MiB` VRAM (`70%` GPU util). No model was loaded and no host process was disturbed.

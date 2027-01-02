@@ -19,7 +19,7 @@
 
 namespace agnes {
 
-// Runtime switch for A/B tests: AGNES_DENSE_Q4=1 keeps dense tensors at Q4_G32.
+// Runtime switch for A/B tests: default uses Q4_G32 for dense matrices; set AGNES_DENSE_Q8=1 to keep Q8_0.
 static bool g_dense_q4 = true;
 
 static void dense_gemv_xq(const BlockQ8_0* W, const int8_t* xq, const float* dx, float* y, int rows, int cols, cudaStream_t s) {
@@ -200,7 +200,7 @@ void AgnesEngine::shutdown() {
     }
     ssd_pending_.clear();
     ssd_reader_.close();
-    for (auto* gv : {&g_attn_front_, &g_mlp_front_, &g_shared_, &g_delta_, &g_sparse_}) {
+    for (auto* gv : {&g_attn_front_, &g_mlp_front_, &g_shared_, &g_delta_}) {
         for (auto& g : *gv) { if (g) { cudaGraphExecDestroy(g); g = nullptr; } }
         gv->clear();
     }
@@ -405,8 +405,7 @@ bool AgnesEngine::load_dense_blob(const std::string& path, bool is_mtp, std::str
     }
 
     // Separate CPU-only embed_tokens from GPU weights to save ~540 MB VRAM.
-    // Keep dense matrices at Q8_0: re-quantizing them to 4-bit added ~9% error
-    // to attention, DeltaNet, the shared expert and the hyper-connections.
+    // Default packs dense matrices to Q4_G32 for memory/bandwidth; set AGNES_DENSE_Q8=1 to keep Q8_0.
     if (!is_mtp) {
         const char* v = std::getenv("AGNES_DENSE_Q8");
         g_dense_q4 = !(v && v[0] && v[0] != '0');
@@ -1016,7 +1015,6 @@ void AgnesEngine::build_cuda_graphs() {
     g_mlp_front_.assign(kNumPhysicalLayers, nullptr);
     g_shared_.assign(kNumPhysicalLayers, nullptr);
     g_delta_.assign(kNumLogicalLayers, nullptr);
-    g_sparse_.assign(kNumLogicalLayers, nullptr);
     for (int phys = 0; phys < kNumPhysicalLayers; ++phys) {
         const LayerWeights& lw = lw_[phys];
         g_attn_front_[phys] = capture([&](cudaStream_t cs) {
@@ -1143,12 +1141,7 @@ void AgnesEngine::flush_ssd_reads(bool wait_demand_only) {
         }
         int slot = staging_cursor_;
         staging_cursor_ = (staging_cursor_ + 1) % kStagingSlots;
-        if (staging_host_req_[slot] >= 0) {
-            // The old host buffer is safe to reuse once its upload finished.
-            cudaEventSynchronize(staging_upload_done_[slot]);
-            ssd_reader_.release(staging_host_req_[slot]);
-            staging_host_req_[slot] = -1;
-        }
+        release_staging_slot(slot);
         staging_tag_[slot] = {-1, -1};
         cudaEventRecord(staging_free_[slot], compute_stream_);
         cudaStreamWaitEvent(copy_stream_, staging_free_[slot], 0);
@@ -1162,6 +1155,15 @@ void AgnesEngine::flush_ssd_reads(bool wait_demand_only) {
         total_ssd_expert_reads_.fetch_add(1, std::memory_order_relaxed);
     }
     ssd_pending_.swap(keep);
+}
+
+void AgnesEngine::release_staging_slot(int slot) {
+    if (staging_host_req_[slot] >= 0) {
+        // The old host buffer is safe to reuse once its upload finished.
+        cudaEventSynchronize(staging_upload_done_[slot]);
+        ssd_reader_.release(staging_host_req_[slot]);
+        staging_host_req_[slot] = -1;
+    }
 }
 
 void AgnesEngine::issue_async_prefetch(int phys_slot, int exp_id) {
@@ -1178,17 +1180,16 @@ void AgnesEngine::issue_async_prefetch(int phys_slot, int exp_id) {
     }
     int slot = staging_cursor_;
     staging_cursor_ = (staging_cursor_ + 1) % kStagingSlots;
+    release_staging_slot(slot);
     uint8_t* d_dst = d_staging_pool_ + static_cast<size_t>(slot) * exp_hdr_.expert_stride;
-    if (phys_slot < h_experts_cached_slots_) {
-        const uint8_t* src = h_experts_ram_ + (static_cast<size_t>(phys_slot) * kNumExperts + exp_id) * exp_hdr_.expert_stride;
-        // Do not overwrite a staging slot that compute-stream kernels may still read.
-        cudaEventRecord(staging_free_[slot], compute_stream_);
-        cudaStreamWaitEvent(copy_stream_, staging_free_[slot], 0);
-        cudaMemcpyAsync(d_dst, src, exp_hdr_.expert_stride, cudaMemcpyHostToDevice, copy_stream_);
-        cudaEventRecord(staging_ready_[slot], copy_stream_);
-        staging_tag_[slot] = {phys_slot, exp_id};
-        residency_.record_prefetch_issued(1);
-    }
+    const uint8_t* src = h_experts_ram_ + (static_cast<size_t>(phys_slot) * kNumExperts + exp_id) * exp_hdr_.expert_stride;
+    // Do not overwrite a staging slot that compute-stream kernels may still read.
+    cudaEventRecord(staging_free_[slot], compute_stream_);
+    cudaStreamWaitEvent(copy_stream_, staging_free_[slot], 0);
+    cudaMemcpyAsync(d_dst, src, exp_hdr_.expert_stride, cudaMemcpyHostToDevice, copy_stream_);
+    cudaEventRecord(staging_ready_[slot], copy_stream_);
+    staging_tag_[slot] = {phys_slot, exp_id};
+    residency_.record_prefetch_issued(1);
 }
 
 const uint8_t* AgnesEngine::fetch_expert_gpu(int phys_slot, int exp_id, bool& was_resident, bool& was_prefetched) {
@@ -1233,6 +1234,7 @@ const uint8_t* AgnesEngine::fetch_expert_gpu(int phys_slot, int exp_id, bool& wa
     // Demand miss -> stream via copy_stream into staging ring (no host wait)
     int slot = staging_cursor_;
     staging_cursor_ = (staging_cursor_ + 1) % kStagingSlots;
+    release_staging_slot(slot);
     uint8_t* d_dst = d_staging_pool_ + static_cast<size_t>(slot) * exp_hdr_.expert_stride;
 
     if (trace_this_) trace_copies_ += 1.0;
@@ -1246,13 +1248,15 @@ const uint8_t* AgnesEngine::fetch_expert_gpu(int phys_slot, int exp_id, bool& wa
         cudaStreamWaitEvent(compute_stream_, staging_ready_[slot], 0);
         total_ram_expert_reads_.fetch_add(1, std::memory_order_relaxed);
     } else {
-        // SSD-backed slot: synchronous copy from a temporary host buffer
+        // SSD-backed slot: synchronous read into reusable host buffer, async H2D on compute_stream
         cudaEventRecord(staging_free_[slot], compute_stream_);
         cudaEventSynchronize(staging_free_[slot]);
-        std::vector<uint8_t> tmp(exp_hdr_.expert_stride);
+        if (ssd_fallback_buf_.size() != exp_hdr_.expert_stride) {
+            ssd_fallback_buf_.resize(exp_hdr_.expert_stride);
+        }
         bool from_ram = false;
-        load_expert_bytes_to_host(phys_slot, exp_id, tmp.data(), from_ram);
-        cudaMemcpy(d_dst, tmp.data(), exp_hdr_.expert_stride, cudaMemcpyHostToDevice);
+        load_expert_bytes_to_host(phys_slot, exp_id, ssd_fallback_buf_.data(), from_ram);
+        cudaMemcpyAsync(d_dst, ssd_fallback_buf_.data(), exp_hdr_.expert_stride, cudaMemcpyHostToDevice, compute_stream_);
         cudaEventRecord(staging_ready_[slot], compute_stream_);
     }
     staging_tag_[slot] = {phys_slot, exp_id};
@@ -1429,12 +1433,8 @@ void AgnesEngine::forward_token(
                 cu::hc_inject_residual(d_h_, d_block_out_, d_hc_inj_, d_h_, kHcCount, kHiddenSize, s);
                 if (trace_) cudaEventRecord(trace_ev_[l][1], s);
             }
-        } else if (use_graphs_ && g_sparse_[l]) {
-            // Sparse Global Attention (QSA) captured as one CUDA graph; positions come from device args
-            cudaGraphLaunch(g_sparse_[l], s);
-            if (trace_) { cudaEventRecord(trace_ev_[l][5], s); cudaEventRecord(trace_ev_[l][1], s); }
         } else {
-            // Sparse Global Attention (QSA) fallback path
+            // Sparse Global Attention (QSA)
             cu::Q8Mat qkvm[3] = {
                 {lw.q_proj, d_attn_q_, kAttnQDim * 2, kHiddenSize},
                 {lw.k_proj, d_attn_k_, kAttnKVDim, kHiddenSize},
@@ -1945,10 +1945,11 @@ int AgnesEngine::sample_token(const GenerateParams& params, uint64_t& rng_state)
             allowed += ok;
         }
         if (!d_grammar_mask_) cu::check_cuda(cudaMalloc(&d_grammar_mask_, kVocabSize), "alloc grammar mask");
-        if (allowed > 0) {
-            cudaMemcpyAsync(d_grammar_mask_, grammar_mask_.data(), kVocabSize, cudaMemcpyHostToDevice, compute_stream_);
-            cu::mask_logits_grammar(d_logits_, d_grammar_mask_, kVocabSize, compute_stream_);
+        if (allowed == 0) {
+            return kTokImEnd;
         }
+        cudaMemcpyAsync(d_grammar_mask_, grammar_mask_.data(), kVocabSize, cudaMemcpyHostToDevice, compute_stream_);
+        cu::mask_logits_grammar(d_logits_, d_grammar_mask_, kVocabSize, compute_stream_);
     }
     float temperature = std::max(0.0f, params.temperature);
     float top_p = std::min(1.0f, std::max(0.0f, params.top_p));
@@ -2022,8 +2023,6 @@ void AgnesEngine::prefill_batch(const std::vector<int>& prompt_ids, int start, i
     if (T < 2 || T > kPrefillBatchCap) return;
     ensure_batch_buffers();
     cudaStream_t s = compute_stream_;
-    const int cap = kPrefillBatchCap;
-    (void)cap;
     static const bool skip_ngram = (std::getenv("AGNES_SKIP_NGRAM") != nullptr);
 
     // PLE n-gram lookups for all tokens before the layer loop.
@@ -2496,8 +2495,9 @@ GenerateStats AgnesEngine::generate(
         cudaMemcpy(h_logits_.data(), d_logits_, kVocabSize * sizeof(float), cudaMemcpyDeviceToHost);
     }
 
-    // Snapshot prompt state so a later request with the same prefix skips prefill
-    if (n_prompt >= 8) {
+    // Snapshot prompt state so a later request with the same prefix skips prefill.
+    // Skip the expensive GPU->CPU copy when we already restored an exact cache hit.
+    if (n_prompt >= 8 && !(restored && prefill_from == n_prompt)) {
         PromptStateCache* slot = nullptr;
         for (auto& e : prompt_cache_) {
             if (e.image_sig == img_sig && e.ids.size() == static_cast<size_t>(n_prompt) &&
@@ -2508,6 +2508,7 @@ GenerateStats AgnesEngine::generate(
             if (static_cast<int>(prompt_cache_.size()) < max_slots) {
                 prompt_cache_.emplace_back();
                 slot = &prompt_cache_.back();
+                prompt_cache_used_.store(static_cast<int>(prompt_cache_.size()), std::memory_order_relaxed);
             } else {
                 slot = &*std::min_element(prompt_cache_.begin(), prompt_cache_.end(),
                     [](const PromptStateCache& a, const PromptStateCache& b) { return a.stamp < b.stamp; });
@@ -2541,11 +2542,13 @@ GenerateStats AgnesEngine::generate(
     uint64_t t_first = 0;
 
     // Reasoning budget: when the prompt ends in  thinking, count generated thinking
-    // tokens and force </think> after the budget expires. Reserve 32 tokens for the
-    // final answer so a long thinking loop cannot consume the whole reply.
+    // tokens and force </think> after the budget expires. Reserve a quarter of
+    // the reply budget (64..2048 tokens) for the final answer so a long thinking
+    // loop cannot consume the whole reply. -1 leaves thinking uncapped.
     if (params.json_mode) json_grammar_.reset();
+    const int answer_reserve = std::max(64, std::min(2048, max_new / 4));
     bool think_budget_active = (prompt_ids[n_prompt - 1] == kTokThinkOpen) && params.reasoning_budget >= 0 && !params.json_mode;
-    int think_remaining = think_budget_active ? std::max(0, std::min(params.reasoning_budget, std::max(0, max_new - 32))) : 0;
+    int think_remaining = think_budget_active ? std::max(0, std::min(params.reasoning_budget, std::max(0, max_new - answer_reserve))) : 0;
 
     for (int step = 0; step < max_new; ++step) {
         uint64_t t_sample0 = now_us();
@@ -2696,6 +2699,7 @@ bool AgnesEngine::load_prefix_cache(const std::string& path, std::string* err) {
     std::vector<int> ids;
     std::vector<uint8_t> state;
     if (ok && n_state != state_bytes()) {
+        std::fclose(f);
         if (err) *err = "prefix cache does not match this model/context: " + path;
         return false;
     }
@@ -2778,6 +2782,7 @@ bool AgnesEngine::load_prompt_cache(const std::string& path, std::string* err) {
     const int max_slots = std::max(1, cfg_.prompt_cache_slots);
     if (static_cast<int>(loaded.size()) > max_slots) loaded.resize(static_cast<size_t>(max_slots));
     prompt_cache_ = std::move(loaded);
+    prompt_cache_used_.store(static_cast<int>(prompt_cache_.size()), std::memory_order_relaxed);
     prompt_cache_tick_ = 1;
     for (auto& e : prompt_cache_) e.stamp = prompt_cache_tick_++;
     return true;
@@ -2899,7 +2904,7 @@ JsonValue AgnesEngine::telemetry_json() const {
     vis["last_encode_ms"] = JsonValue::make_num(vision_.last_encode_ms());
     j["vision"] = std::move(vis);
     JsonValue pc = JsonValue::make_obj();
-    pc["slots_used"] = JsonValue::make_num(static_cast<double>(prompt_cache_.size()));
+    pc["slots_used"] = JsonValue::make_num(static_cast<double>(prompt_cache_used_.load(std::memory_order_relaxed)));
     pc["slots_max"] = JsonValue::make_num(cfg_.prompt_cache_slots);
     j["prompt_cache"] = std::move(pc);
 

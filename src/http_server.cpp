@@ -41,6 +41,29 @@ void HttpServer::leave_inference() {
     infer_slots_.fetch_sub(1, std::memory_order_acq_rel);
 }
 
+// Extract complete UTF-8 prefix so multi-byte CJK/emoji tokens never split mid-sequence.
+static std::string flush_utf8_prefix(std::string& buf) {
+    if (buf.empty()) return "";
+    size_t valid = buf.size();
+    size_t i = 0;
+    while (i < buf.size()) {
+        unsigned char c = static_cast<unsigned char>(buf[i]);
+        size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
+        if (i + len > buf.size()) { valid = i; break; }
+        i += len;
+    }
+    std::string out = buf.substr(0, valid);
+    buf.erase(0, valid);
+    return out;
+}
+
+static std::string trim_ows(std::string val) {
+    size_t s = val.find_first_not_of(" \t");
+    if (s == std::string::npos) return "";
+    size_t e = val.find_last_not_of(" \t");
+    return val.substr(s, e - s + 1);
+}
+
 // True when the client has closed its side of the connection (e.g. pressed Stop).
 static bool peer_closed(int fd) {
     char c = 0;
@@ -290,6 +313,17 @@ static void parse_response_format(const JsonValue& req, GenerateParams& gp) {
     if (req.has("json_mode") && req.at("json_mode").get_bool(false)) gp.json_mode = true;
 }
 
+// Default thinking budget per reasoning effort. The model card gives no fixed
+// token cap; xhigh needs room for a full plan, so keep a generous cap that the
+// engine still limits to leave answer space. Explicit request values override it.
+static int default_reasoning_budget(const std::string& eff) {
+    if (eff == "off") return 0;
+    if (eff == "low") return 512;
+    if (eff == "medium") return 1024;
+    if (eff == "high") return 2048;
+    return 4096; // xhigh
+}
+
 static void parse_sampling_penalties(const JsonValue& req, GenerateParams& gp) {
     if (req.has("repeat_penalty")) gp.repeat_penalty = static_cast<float>(req.at("repeat_penalty").get_num(gp.repeat_penalty));
     else if (req.has("repetition_penalty")) gp.repeat_penalty = static_cast<float>(req.at("repetition_penalty").get_num(gp.repeat_penalty));
@@ -334,6 +368,7 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     gp.top_p = static_cast<float>(req.at("top_p").get_num(0.95));
     gp.top_k = static_cast<int>(req.at("top_k").get_int(20));
+    gp.reasoning_budget = default_reasoning_budget(eff);
     parse_sampling_penalties(req, gp);
     parse_response_format(req, gp);
     if (gp.json_mode) eff = "off"; // constrained JSON must not start inside a think block
@@ -430,20 +465,7 @@ void HttpServer::handle_openai_chat(int fd, const JsonValue& req) {
         };
 
         // Extract complete UTF-8 prefix so multi-byte CJK/emoji tokens never split mid-sequence
-        auto flush_utf8 = [](std::string& buf) -> std::string {
-            if (buf.empty()) return "";
-            size_t valid = buf.size();
-            size_t i = 0;
-            while (i < buf.size()) {
-                unsigned char c = static_cast<unsigned char>(buf[i]);
-                size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
-                if (i + len > buf.size()) { valid = i; break; }
-                i += len;
-            }
-            std::string out = buf.substr(0, valid);
-            buf.erase(0, valid);
-            return out;
-        };
+        auto flush_utf8 = flush_utf8_prefix;
 
         std::string utf8_buf;
         auto st = engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
@@ -640,6 +662,7 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
     std::string eff = think_on ? "high" : "off";
 
     GenerateParams gp;
+    gp.reasoning_budget = default_reasoning_budget(eff);
     gp.max_new_tokens = static_cast<int>(req.at("max_tokens").get_int(512));
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     parse_sampling_penalties(req, gp);
@@ -728,20 +751,7 @@ void HttpServer::handle_anthropic_messages(int fd, const JsonValue& req) {
                 had_tool = true;
             }
         };
-        auto flush_utf8 = [](std::string& buf) -> std::string {
-            if (buf.empty()) return "";
-            size_t valid = buf.size();
-            size_t i = 0;
-            while (i < buf.size()) {
-                unsigned char c = static_cast<unsigned char>(buf[i]);
-                size_t len = (c < 0x80) ? 1 : ((c & 0xE0) == 0xC0) ? 2 : ((c & 0xF0) == 0xE0) ? 3 : ((c & 0xF8) == 0xF0) ? 4 : 1;
-                if (i + len > buf.size()) { valid = i; break; }
-                i += len;
-            }
-            std::string out = buf.substr(0, valid);
-            buf.erase(0, valid);
-            return out;
-        };
+        auto flush_utf8 = flush_utf8_prefix;
 
         bool in_think = think_on;
         bool think_open = false, text_open = false, in_tool = false, had_tool = false;
@@ -917,8 +927,10 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
             msgs.push_back(std::move(cm));
         }
     }
-    std::string eff = req.at("reasoning").at("effort").get_str("xhigh");
+    std::string eff = AgnesMoeChatEncoder::normalize_reasoning_effort(
+        req.at("reasoning").at("effort").get_str("xhigh"), false, true);
     GenerateParams gp;
+    gp.reasoning_budget = default_reasoning_budget(eff);
     gp.max_new_tokens = static_cast<int>(req.at("max_output_tokens").get_int(512));
     gp.temperature = static_cast<float>(req.at("temperature").get_num(0.7));
     parse_sampling_penalties(req, gp);
@@ -948,16 +960,46 @@ void HttpServer::handle_responses_api(int fd, const JsonValue& req) {
 
     if (stream) {
         bool in_think = (eff != "off");
+        bool in_tool = false;
+        std::string utf8_buf;
+        auto emit_delta = [&](const std::string& text, bool reasoning) {
+            if (text.empty()) return;
+            JsonValue ev = JsonValue::make_obj();
+            ev["type"] = JsonValue::make_str(reasoning ? "response.reasoning.delta" : "response.output_text.delta");
+            ev["delta"] = JsonValue::make_str(text);
+            send_sse_event(fd, ev.at("type").str_val, json_dump(ev));
+        };
         engine_.generate(prompt_ids, gp, [&](int tid) -> bool {
             if (peer_closed(fd)) return false;
-            if (tid == kTokThinkClose) { in_think = false; return true; }
-            if (engine_.tokenizer().is_special(tid)) return true;
-            JsonValue ev = JsonValue::make_obj();
-            ev["type"] = JsonValue::make_str(in_think ? "response.reasoning.delta" : "response.output_text.delta");
-            ev["delta"] = JsonValue::make_str(engine_.tokenizer().decode_token(tid));
-            send_sse_event(fd, ev.at("type").str_val, json_dump(ev));
+            if (tid == kTokThinkClose) {
+                emit_delta(utf8_buf, in_think);
+                utf8_buf.clear();
+                in_think = false;
+                return true;
+            }
+            if (tid == kTokThinkOpen) {
+                emit_delta(utf8_buf, in_think);
+                utf8_buf.clear();
+                in_think = true;
+                return true;
+            }
+            if (tid == kTokToolCallOpen) {
+                emit_delta(utf8_buf, in_think);
+                utf8_buf.clear();
+                in_tool = true;
+                return true;
+            }
+            if (tid == kTokToolCallClose) {
+                in_tool = false;
+                return true;
+            }
+            if (in_tool || engine_.tokenizer().is_special(tid)) return true;
+            utf8_buf += engine_.tokenizer().decode_token(tid);
+            std::string ready = flush_utf8_prefix(utf8_buf);
+            emit_delta(ready, in_think);
             return true;
         });
+        if (!utf8_buf.empty()) emit_delta(utf8_buf, in_think);
         send_sse_event(fd, "response.completed", "{\"type\":\"response.completed\",\"id\":" + json_escape(rid) + "}");
         return;
     }
@@ -1005,6 +1047,12 @@ void HttpServer::handle_telemetry_stream(int fd) {
 }
 
 void HttpServer::handle_client(int fd) {
+    // Prevent slow/stalled clients from tying up a detached handler thread indefinitely.
+    struct timeval rcv_to {};
+    rcv_to.tv_sec = 30;
+    rcv_to.tv_usec = 0;
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &rcv_to, sizeof(rcv_to));
+
     std::string req_buf;
     req_buf.reserve(4096);
     char tmp[4096];
@@ -1029,10 +1077,16 @@ void HttpServer::handle_client(int fd) {
     std::string query_api_key;
     if (qpos != std::string::npos) {
         std::string query = path.substr(qpos + 1);
-        size_t kp = query.find("api_key=");
-        if (kp != std::string::npos) {
-            size_t kend = query.find('&', kp);
-            query_api_key = query.substr(kp + 8, kend == std::string::npos ? std::string::npos : kend - (kp + 8));
+        size_t pos = 0;
+        while (pos < query.size()) {
+            size_t amp = query.find('&', pos);
+            std::string part = query.substr(pos, amp == std::string::npos ? std::string::npos : amp - pos);
+            if (part.compare(0, 8, "api_key=") == 0) {
+                query_api_key = part.substr(8);
+                break;
+            }
+            if (amp == std::string::npos) break;
+            pos = amp + 1;
         }
         path = path.substr(0, qpos);
     }
@@ -1068,15 +1122,12 @@ void HttpServer::handle_client(int fd) {
                 content_len = static_cast<size_t>(n);
                 has_content_len = true;
             } else if (name == "authorization") {
-                std::string val = line.substr(colon + 1);
-                size_t s = val.find_first_not_of(" \t");
-                if (s != std::string::npos) val = val.substr(s);
-                if (val.size() > 7 && (val.compare(0, 7, "Bearer ") == 0 || val.compare(0, 7, "bearer ") == 0)) auth_bearer = val.substr(7);
+                std::string val = trim_ows(line.substr(colon + 1));
+                if (val.size() > 7 && (val.compare(0, 7, "Bearer ") == 0 || val.compare(0, 7, "bearer ") == 0)) {
+                    auth_bearer = trim_ows(val.substr(7));
+                }
             } else if (name == "x-api-key") {
-                std::string val = line.substr(colon + 1);
-                size_t s = val.find_first_not_of(" \t");
-                if (s != std::string::npos) val = val.substr(s);
-                auth_x_api_key = val;
+                auth_x_api_key = trim_ows(line.substr(colon + 1));
             }
         }
     }
@@ -1188,11 +1239,6 @@ void HttpServer::handle_client(int fd) {
 
     // Inference APIs
     if (method == "POST") {
-        if (path == "/v1/messages") {
-            if (const char* dp = std::getenv("AGNES_DUMP_REQ")) {
-                if (FILE* df = std::fopen(dp, "wb")) { std::fwrite(body.data(), 1, body.size(), df); std::fclose(df); }
-            }
-        }
         JsonValue req;
         std::string jerr;
         if (!json_parse(body, req, &jerr)) {

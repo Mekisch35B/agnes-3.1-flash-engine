@@ -72,8 +72,8 @@ void NgramStore::compute_ngram_ids(int prev2_id, int prev1_id, int curr_id, int6
     const int64_t eos = kTokEndOfText;
     int64_t s0 = curr_id;
     // Shifted history stops at the most recent EOS, including when the current token is EOS.
-    int64_t s1 = (prev1_id == eos) ? eos : prev1_id;
-    int64_t s2 = (prev1_id == eos || prev2_id == eos) ? eos : prev2_id;
+    int64_t s1 = (curr_id == eos || prev1_id == eos) ? eos : prev1_id;
+    int64_t s2 = (curr_id == eos || prev1_id == eos || prev2_id == eos) ? eos : prev2_id;
 
     uint64_t m0 = static_cast<uint64_t>(hdr_.layer_multipliers[0]);
     uint64_t m1 = static_cast<uint64_t>(hdr_.layer_multipliers[1]);
@@ -179,11 +179,9 @@ void NgramStore::worker_loop(int tid) {
 }
 
 void NgramStore::lookup_token(int prev2_id, int prev1_id, int curr_id, float* dst) {
-    if (fd_ < 0 || workers_.empty()) {
-        if (fd_ < 0) {
-            std::memset(dst, 0, sizeof(float) * kPleEmbedDim);
-            return;
-        }
+    if (fd_ < 0) {
+        std::memset(dst, 0, sizeof(float) * kPleEmbedDim);
+        return;
     }
     int64_t ids[kNgramNumHeads];
     compute_ngram_ids(prev2_id, prev1_id, curr_id, ids);

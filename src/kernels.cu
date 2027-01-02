@@ -59,16 +59,6 @@ __device__ __forceinline__ float q8_block_dot(const BlockQ8_0& blk, const float*
     return d * bsum;
 }
 
-// One 32-bit word of 4 signed int8 values dotted with 4 floats.
-__device__ __forceinline__ float dot4_q8_word(uint32_t w, const float* xp) {
-    float s = 0.0f;
-    s += static_cast<float>(static_cast<int8_t>(w & 0xFFu)) * xp[0];
-    s += static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFFu)) * xp[1];
-    s += static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFFu)) * xp[2];
-    s += static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFFu)) * xp[3];
-    return s;
-}
-
 // Row dot for a Q8 row: one lane per block, keeping block bytes contiguous per lane
 // (best L1 cache-line reuse measured on SM89).
 __device__ __forceinline__ float q8_row_dot(const BlockQ8_0* __restrict__ wrow, int nb,
@@ -196,30 +186,6 @@ __device__ __forceinline__ float q4_block_dot(const BlockQ4_G32& blk, const floa
         bsum += static_cast<float>(static_cast<int>(b1 >> 4) - 8) * xv.w;
     }
     return d * bsum;
-}
-
-// 8 packed 4-bit values in one uint32, offset-by-8, dotted with 8 floats.
-__device__ __forceinline__ float dot8_q4_word(uint32_t w, const float* xp) {
-    float s = 0.0f;
-    s += static_cast<float>(static_cast<int>(w & 0x0Fu) - 8) * xp[0];
-    s += static_cast<float>(static_cast<int>((w >> 4) & 0x0Fu) - 8) * xp[1];
-    s += static_cast<float>(static_cast<int>((w >> 8) & 0x0Fu) - 8) * xp[2];
-    s += static_cast<float>(static_cast<int>((w >> 12) & 0x0Fu) - 8) * xp[3];
-    s += static_cast<float>(static_cast<int>((w >> 16) & 0x0Fu) - 8) * xp[4];
-    s += static_cast<float>(static_cast<int>((w >> 20) & 0x0Fu) - 8) * xp[5];
-    s += static_cast<float>(static_cast<int>((w >> 24) & 0x0Fu) - 8) * xp[6];
-    s += static_cast<float>(static_cast<int>((w >> 28) & 0x0Fu) - 8) * xp[7];
-    return s;
-}
-
-// 4 packed 4-bit values in the low 16 bits of a word, offset-by-8, dotted with 4 floats.
-__device__ __forceinline__ float dot4_q4_half(uint32_t h, const float* xp) {
-    float s = 0.0f;
-    s += static_cast<float>(static_cast<int>(h & 0x0Fu) - 8) * xp[0];
-    s += static_cast<float>(static_cast<int>((h >> 4) & 0x0Fu) - 8) * xp[1];
-    s += static_cast<float>(static_cast<int>((h >> 8) & 0x0Fu) - 8) * xp[2];
-    s += static_cast<float>(static_cast<int>((h >> 12) & 0x0Fu) - 8) * xp[3];
-    return s;
 }
 
 __device__ __forceinline__ float q4_row_dot(const BlockQ4_G32* __restrict__ wrow, int nb,
@@ -550,8 +516,10 @@ __global__ void k_q4_dp4a_experts_gate_up(
 
 void q4_g32_experts_gate_up_xq(const ExpertTask* tasks, int n_exp, const int8_t* xq, const float* dx,
                                float* inter_all, int inter, int cols, cudaStream_t s) {
+    if (n_exp <= 0) return;
+    if (n_exp > 8) n_exp = 8;
     ExpertBatch b{};
-    for (int i = 0; i < n_exp && i < 8; ++i) b.t[i] = tasks[i];
+    for (int i = 0; i < n_exp; ++i) b.t[i] = tasks[i];
     int per_exp = (inter + 3) / 4;
     k_q4_dp4a_experts_gate_up<<<n_exp * per_exp, 128, 0, s>>>(b, n_exp, xq, dx, inter_all, inter, cols / 32);
 }
@@ -580,8 +548,10 @@ __global__ void k_q4_dp4a_experts_down(
 
 void q4_g32_experts_down_xq(const ExpertTask* tasks, int n_exp, const int8_t* xq, const float* dx,
                             float* moe_out, int hidden, int inter, cudaStream_t s) {
+    if (n_exp <= 0) return;
+    if (n_exp > 8) n_exp = 8;
     ExpertBatch b{};
-    for (int i = 0; i < n_exp && i < 8; ++i) b.t[i] = tasks[i];
+    for (int i = 0; i < n_exp; ++i) b.t[i] = tasks[i];
     int per_exp = (hidden + 15) / 16;
     k_q4_dp4a_experts_down<<<n_exp * per_exp, 128, 0, s>>>(b, n_exp, xq, dx, moe_out, hidden, inter, inter / 32);
 }
@@ -1880,9 +1850,17 @@ __global__ void k_topk_partial(const float* __restrict__ logits, int n, int k,
         if (ptr < cnt && lv[ptr] == top_v[t] && li[ptr] == top_i[t]) ptr++;
         __syncthreads();
     }
-    if (tid < k) {
-        out_v[blockIdx.x * kCandK + tid] = top_v[tid];
-        out_i[blockIdx.x * kCandK + tid] = top_i[tid];
+    // Fill all kCandK slots. The merge pass scans the whole [kCandBlocks * kCandK]
+    // array, so unused slots must be marked invalid instead of holding stale data
+    // (which could add phantom tokens to top-k/top-p sampling).
+    if (tid < kCandK) {
+        if (tid < k) {
+            out_v[blockIdx.x * kCandK + tid] = top_v[tid];
+            out_i[blockIdx.x * kCandK + tid] = top_i[tid];
+        } else {
+            out_v[blockIdx.x * kCandK + tid] = -1e38f;
+            out_i[blockIdx.x * kCandK + tid] = -1;
+        }
     }
 }
 

@@ -162,7 +162,12 @@ installed llama.cpp source:
 
 Defaults: `repeat_penalty=1.0` (off), `dry_multiplier=0.0` (off),
 `dry_base=1.75`, `dry_allowed_length=2`, penalty window 256,
-`reasoning_budget=256` (`-1` = unrestricted, `0` = end thinking immediately).
+`reasoning_budget` by effort (`low` 512, `medium` 1024, `high` 2048, `xhigh` 4096;
+`-1` = unrestricted, `0` = end thinking immediately). The engine reserves a
+quarter of the reply budget (64..2048 tokens) for the answer. The earlier fixed
+256-token cap cut xhigh thinking mid-sentence and hurt long code answers.
+The WebUI now defaults to 8192 max tokens and shows a warning when a reply stops
+at the token limit.
 The penalty samplers follow llama.cpp's defaults and are off unless requested.
 A quality test showed that enabling them by default degraded math and code
 answers, while the reasoning budget alone stops the thinking loop. All are overridable per request
@@ -231,3 +236,65 @@ the prime function is correct, and a weather tool request emits a valid
   until the model's MTP prefill convention is confirmed.
 - **Vision decoder dependency**: image decode still requires `python3` and
   PIL (`Pillow`) on the server. No image library is vendored in this project.
+
+## Round 4 audit (comprehensive code review & fixes — no model load)
+
+All findings below were identified via static audit and verified via compilation + non-model-loading unit tests (`./build/agnes-tests`).
+
+### Fixed bugs, leaks, and races
+
+1. **`ExpertReader` buffer leak on staging ring overwrite (CRITICAL)** — `src/engine.hpp`, `src/engine.cpp`.
+   - `issue_async_prefetch()` and `fetch_expert_gpu()` overwrote staging ring slots without releasing `staging_host_req_[slot]` (unlike `flush_ssd_reads()`), which under SSD-backed expert paging could permanently leak all 32 `ExpertReader` buffers until `request()` returned `-1` forever.
+   - Extracted `AgnesEngine::release_staging_slot(int slot)` and called it in `flush_ssd_reads()`, `issue_async_prefetch()`, and `fetch_expert_gpu()`.
+2. **Data race in `telemetry_json()` on `prompt_cache_.size()` (HIGH)** — `src/engine.hpp`, `src/engine.cpp`.
+   - `telemetry_json()` read `prompt_cache_.size()` without `infer_mu_` while `generate()` / `load_prompt_cache()` mutated `prompt_cache_`.
+   - Added `std::atomic<int> prompt_cache_used_{0}` updated on mutation and read lock-free in `telemetry_json()`.
+3. **`FILE*` leak in `load_prefix_cache()` (HIGH)** — `src/engine.cpp`.
+   - Returning `false` on `n_state != state_bytes()` skipped `std::fclose(f)`. Added `std::fclose(f)` before returning.
+4. **N-gram EOS shift boundary bug (HIGH)** — `src/ngram_store.cpp`, `src/tests.cpp`.
+   - `compute_ngram_ids()` omitted `curr_id == eos ||` for `s1` and `s2`, diverging from its comment and `_shift_right_ignore_eos` when the current token is EOS.
+   - Fixed both `s1` and `s2` and added `test_ngram_eos_shift()` using a synthetic temporary file.
+5. **Grammar dead-end handling in `sample_token()` (MEDIUM)** — `src/engine.cpp`.
+   - When `json_mode` yielded `allowed == 0`, masking was skipped and unmasked sampling ran. Now returns `kTokImEnd` cleanly.
+6. **Per-miss 1.77 MB heap allocation & default-stream copy in SSD expert fallback (MEDIUM)** — `src/engine.hpp`, `src/engine.cpp`.
+   - Replaced the temporary `std::vector<uint8_t>` and synchronous default-stream `cudaMemcpy` in `fetch_expert_gpu()` with a reusable `ssd_fallback_buf_` member and `cudaMemcpyAsync(..., compute_stream_)`.
+7. **Redundant `snapshot_state()` on exact prompt cache hit (MEDIUM)** — `src/engine.cpp`.
+   - Skipped the expensive GPU-to-CPU state snapshot when `restored && prefill_from == n_prompt`.
+8. **`ExpertReader` busy-spin and double lock (MEDIUM)** — `src/expert_reader.hpp`, `src/expert_reader.cpp`.
+   - Replaced `std::this_thread::yield()` polling in `wait()` with a `done_cv_` condition variable notified when a slot finishes reading.
+   - Merged the back-to-back mutex locks in `worker_loop()`.
+9. **HTTP server hardening & streaming parity (HIGH/MEDIUM)** — `src/http_server.cpp`.
+   - Added a 30s `SO_RCVTIMEO` on accepted sockets so slow/stalled clients cannot leak detached handler threads forever.
+   - Fixed query-string `api_key=` parsing to match exact parameter names instead of substrings like `foo_api_key=`.
+   - Added trailing whitespace trimming via `trim_ows()` for `Authorization` and `X-Api-Key` headers.
+   - Hoisted duplicated `flush_utf8` lambda into file-local `flush_utf8_prefix()` and reused it in OpenAI Chat, Anthropic Messages, and Responses API streaming.
+   - Updated `/v1/responses` streaming to handle `kTokThinkOpen`, `kTokToolCallOpen`, and `kTokToolCallClose` so raw XML tool tags do not leak and UTF-8 sequences are not split mid-codepoint.
+   - Removed the `AGNES_DUMP_REQ` debug file-write relic on `/v1/messages`.
+10. **WebUI telemetry SSE auth & cleanup (MEDIUM)** — `src/webui_html.hpp`.
+    - Passed `?api_key=` on `EventSource('/api/telemetry/stream')` when `API_KEY` is present so live streaming works with auth enabled.
+    - Removed a no-op regex in `renderMd()`.
+11. **Vision decoder bounds & PatchEmbed AVX2 (MEDIUM)** — `src/vision.cpp`.
+    - Capped decoded child stdout buffer at 64 MiB and bounded `gh * gw <= 16384`.
+    - Replaced the scalar inner loop in `PatchEmbed` with the existing AVX2 `dot_f32()` helper.
+12. **`n_exp` bounds clamp in dp4a expert launchers (MEDIUM)** — `src/kernels.cu`.
+    - Matched the non-dp4a launchers by clamping `n_exp` to `[1, 8]` in `q4_g32_experts_gate_up_xq()` and `q4_g32_experts_down_xq()` before launch.
+13. **`AGNES_MAX_QUEUE` / `--max-queue` validation (LOW)** — `src/main.cpp`.
+    - Avoided calling `std::getenv("AGNES_MAX_QUEUE")` twice and clamped both env and CLI values to `>= 1` so zero/negative inputs cannot wrap to `SIZE_MAX` or disable inference.
+
+### Dead code & cleanup
+
+- `src/engine.hpp`, `src/engine.cpp`: removed unused `g_sparse_` graph vector, removed redundant `if (phys_slot < h_experts_cached_slots_)` in `issue_async_prefetch()`, removed unused `cap` in `prefill_batch()`, updated stale `AGNES_DENSE_Q4` / `Q8_0` comments.
+- `src/residency.cpp`: removed unused `cold_res`, `hot_out`, `extra_room`, and `n` allocations/variables in `compute_rebalance_swaps()`.
+- `src/ngram_store.cpp`: removed redundant nested `if (fd_ < 0)` guard in `lookup_token()`.
+- `src/kernels.cu`: removed unused `dot4_q8_word`, `dot8_q4_word`, and `dot4_q4_half` device helpers.
+- `src/json_grammar.hpp`: removed unused `ns` variable.
+- `src/chat_encoder.cpp`: removed unused `<regex>` include and added explicit `<cmath>`.
+
+### Open items (not modified in this pass)
+
+- `src/engine.cpp` (`forward_token`): spawns a fresh `std::thread ple_lookup_th` per token to overlap `ngram_.lookup_token()` with layer 0. A persistent 1-thread helper would avoid per-token OS thread creation overhead while keeping the overlap.
+- `src/engine.cpp` (`sample_token`, `json_mode`): scans and copies `JsonGrammar` for all 248,320 vocab tokens on CPU each step; precomputing/caching token transitions or pruning invalid prefixes would speed up constrained decoding.
+- `src/engine.cpp` (`mtp_draft_token`): performs repeated `unordered_map` string lookups per draft token (including `lm_head.weight` instead of cached `lm_head_`).
+- `src/engine.cpp` (`cpu_frac_rr` / `cpu_frac_rr_b`): function-local `static uint32_t` counters could be moved to class members for cleaner multi-instance hygiene.
+- `src/tokenizer.cpp`: unreachable/redundant single-byte lookup after the `n <= 64` fast path in `bpe_encode_piece()`.
+- `src/tests.cpp`: leftover `build/probe.cpp` / `build/probe` debug artifacts are outside `src/`.

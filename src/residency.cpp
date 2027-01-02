@@ -270,26 +270,14 @@ std::vector<SwapDecision> ResidencyController::compute_rebalance_swaps(int max_s
     std::vector<SwapDecision> swaps;
     if (capacity_ <= 0 || max_swaps <= 0) return swaps;
 
-    std::vector<std::pair<double, ExpertId>> cold_res, hot_out;
-    cold_res.reserve(resident_count_);
-    hot_out.reserve(2048);
-
     // Per-slot upgrade: swap the coldest resident expert of each layer with the
     // hottest non-resident candidate of the SAME layer. This works when the cache
     // is completely full and keeps the per-layer quota distribution intact.
-    int res_in_slot[kTotalExpertSlots] = {};
-    for (int s = 0; s < kTotalExpertSlots; ++s) {
-        for (int e = 0; e < kNumExperts; ++e) {
-            if (resident_[s][e]) res_in_slot[s]++;
-        }
-    }
-
     std::vector<std::pair<double, SwapDecision>> ranked;
     for (int s = 0; s < kTotalExpertSlots; ++s) {
         int q = quota_[s];
         if (q <= 0) continue;
         std::vector<std::pair<double, int>> res, out;
-        int extra_room = q - res_in_slot[s];
         for (int e = 0; e < kNumExperts; ++e) {
             double sc = compute_score(s, e);
             if (resident_[s][e]) {
@@ -302,7 +290,6 @@ std::vector<SwapDecision> ResidencyController::compute_rebalance_swaps(int max_s
         // coldest resident can still be upgraded by a clearly hotter candidate.
         std::sort(res.begin(), res.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
         std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
-        size_t n = std::min(res.size(), out.size() + static_cast<size_t>(std::max(0, extra_room)));
         size_t ri = 0;
         for (size_t oi = 0; oi < out.size(); ++oi) {
             // Pair the hottest candidate with the coldest resident of this layer.
@@ -317,7 +304,6 @@ std::vector<SwapDecision> ResidencyController::compute_rebalance_swaps(int max_s
             ri++;
             if (ranked.size() >= static_cast<size_t>(max_swaps) * 4) break;
         }
-        (void)n;
     }
     std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
     for (size_t i = 0; i < ranked.size() && swaps.size() < static_cast<size_t>(max_swaps); ++i) {

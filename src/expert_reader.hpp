@@ -69,6 +69,7 @@ private:
 
     std::mutex mu_;
     std::condition_variable cv_;
+    std::condition_variable done_cv_;
     std::deque<int> queue_;
     bool stop_ = false;
     std::vector<std::thread> workers_;

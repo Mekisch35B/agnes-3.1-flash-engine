@@ -28,7 +28,9 @@ int main(int argc, char** argv) {
     std::string warm_prefix_file;
     std::string prompt_cache_file = std::getenv("AGNES_PROMPT_CACHE_FILE") ? std::getenv("AGNES_PROMPT_CACHE_FILE") : "";
     std::string api_key = std::getenv("AGNES_API_KEY") ? std::getenv("AGNES_API_KEY") : "";
-    size_t max_queue = std::getenv("AGNES_MAX_QUEUE") ? static_cast<size_t>(std::atoll(std::getenv("AGNES_MAX_QUEUE"))) : 8;
+    long long env_max_queue = 8;
+    if (const char* v = std::getenv("AGNES_MAX_QUEUE")) env_max_queue = std::atoll(v);
+    size_t max_queue = static_cast<size_t>(env_max_queue > 0 ? env_max_queue : 1);
     auto prefix_cache_path = []() -> std::string {
         const char* home = std::getenv("HOME");
         return std::string(home ? home : ".") + "/.cache/agnes/claude_prefix.bin";
@@ -61,7 +63,10 @@ int main(int argc, char** argv) {
         else if (a == "--expert-ram-slots" && i + 1 < argc) cfg.expert_ram_slots = std::atoi(argv[++i]);
         else if (a == "--prefill-chunk" && i + 1 < argc) cfg.prefill_batch_max = std::atoi(argv[++i]);
         else if (a == "--api-key" && i + 1 < argc) api_key = argv[++i];
-        else if (a == "--max-queue" && i + 1 < argc) max_queue = static_cast<size_t>(std::atoll(argv[++i]));
+        else if (a == "--max-queue" && i + 1 < argc) {
+            long long q = std::atoll(argv[++i]);
+            max_queue = static_cast<size_t>(q > 0 ? q : 1);
+        }
         else if (a == "--help" || a == "-h") {
             std::printf("Usage: agnes-server --model-dir DIR --pack-dir DIR [--host 127.0.0.1] [--port 8080]\n"
                         "                    (or set AGNES_MODEL_DIR and AGNES_PACK_DIR)\n"

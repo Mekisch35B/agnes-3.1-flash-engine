@@ -127,20 +127,17 @@ void ExpertReader::close() {
 void ExpertReader::worker_loop() {
     for (;;) {
         int id = -1;
+        uint64_t expert = 0;
         {
             std::unique_lock<std::mutex> lk(mu_);
             cv_.wait(lk, [this] { return stop_ || !queue_.empty(); });
             if (stop_ && queue_.empty()) return;
             id = queue_.front();
             queue_.pop_front();
+            slots_[static_cast<size_t>(id)].state = 2;
+            expert = slots_[static_cast<size_t>(id)].expert;
         }
         Slot& sl = slots_[static_cast<size_t>(id)];
-        uint64_t expert = 0;
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            sl.state = 2;
-            expert = sl.expert;
-        }
 
         const uint64_t off = data_offset_ + expert * stride_;
         const uint64_t aligned_off = off - (off % kAlign);
@@ -166,6 +163,7 @@ void ExpertReader::worker_loop() {
             std::lock_guard<std::mutex> lk(mu_);
             sl.state = ok ? 3 : 4;
         }
+        done_cv_.notify_all();
     }
 }
 
@@ -193,12 +191,12 @@ int ExpertReader::status(int id) {
 
 bool ExpertReader::wait(int id) {
     if (id < 0 || id >= num_buffers_) return false;
-    for (;;) {
-        int st = status(id);
-        if (st == 3) return true;
-        if (st == 4 || st == 0) return false;
-        std::this_thread::yield();
-    }
+    std::unique_lock<std::mutex> lk(mu_);
+    done_cv_.wait(lk, [this, id] {
+        int st = slots_[static_cast<size_t>(id)].state;
+        return st == 3 || st == 4 || st == 0;
+    });
+    return slots_[static_cast<size_t>(id)].state == 3;
 }
 
 const uint8_t* ExpertReader::data(int id) const {

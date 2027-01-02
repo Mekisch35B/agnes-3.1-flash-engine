@@ -122,7 +122,6 @@ private:
         }
         if (kind == K_NUMBER) {
             bool cont = false;
-            uint8_t ns = num_state;
             switch (num_state) {
                 case NS_SIGN:
                     if (c == '0') { num_state = NS_ZERO; cont = true; }
@@ -162,7 +161,6 @@ private:
                     return false;
             }
             if (cont) return true;
-            (void)ns;
             if (!num_accepting()) return false;
             kind = K_NONE;
             finish_value();

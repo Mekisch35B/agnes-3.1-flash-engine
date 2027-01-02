@@ -3,8 +3,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdio>
-#include <regex>
 
 namespace agnes {
 

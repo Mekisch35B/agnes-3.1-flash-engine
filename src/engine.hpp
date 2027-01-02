@@ -279,7 +279,6 @@ private:
     std::vector<cudaGraphExec_t> g_mlp_front_;
     std::vector<cudaGraphExec_t> g_shared_;
     std::vector<cudaGraphExec_t> g_delta_;
-    std::vector<cudaGraphExec_t> g_sparse_;
     bool use_graphs_ = false;
     void build_cuda_graphs();
     // (phys_slot * 256 + exp_id) -> cache slot index or -1
@@ -382,6 +381,7 @@ private:
     float* h_cpu_out_ = nullptr;   // pinned host accumulator for CPU experts
     std::vector<float> cpu_parts_;          // [8 * kHiddenSize] scratch for CPU experts
     std::vector<std::vector<uint8_t>> cpu_expert_tmp_; // fallback buffers for SSD-backed experts
+    std::vector<uint8_t> ssd_fallback_buf_;            // reusable buffer for GPU SSD demand miss
     int* h_topk_idx_ = nullptr;    // pinned host top-k indices
     float* h_topk_w_ = nullptr;    // pinned host top-k weights
     float* d_cpu_out_ = nullptr;   // device buffer [kHiddenSize] for CPU expert output
@@ -415,6 +415,7 @@ private:
 
     // Live runtime metrics
     std::atomic<int> active_ctx_len_{0};
+    std::atomic<int> prompt_cache_used_{0};
     std::atomic<double> last_tps_{0.0};
     std::atomic<double> last_ttft_ms_{0.0};
     std::atomic<uint64_t> total_tokens_gen_{0};
@@ -454,6 +455,7 @@ private:
 
     void embed_token_to_gpu(int token_id, float* d_out);
     // Returns device pointer to expert weights (either resident VRAM slot or async-loaded staging slot)
+    void release_staging_slot(int slot);
     const uint8_t* fetch_expert_gpu(int phys_slot, int exp_id, bool& was_resident, bool& was_prefetched);
     void issue_async_prefetch(int phys_slot, int exp_id);
     void apply_rebalance_swaps();

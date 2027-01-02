@@ -287,7 +287,7 @@ inline constexpr const char* kWebUiHtml = R"AGNESHTML(<!DOCTYPE html>
             </select>
           </span>
           <span class="pill"><label for="temp">Temp</label><input type="number" id="temp" value="0.7" min="0" max="2" step="0.1"></span>
-          <span class="pill"><label for="maxTok">Max tok</label><input type="number" id="maxTok" value="2048" min="16" max="4096" step="32"></span>
+          <span class="pill"><label for="maxTok">Max tok</label><input type="number" id="maxTok" value="8192" min="16" max="8192" step="32"></span>
           <label class="tool-btn" for="imgFile">+ Image
             <input type="file" id="imgFile" accept="image/*" style="display:none" onchange="onImagePick(this)">
           </label>
@@ -403,7 +403,7 @@ function renderMd(s) {
     h = h.replace(/^### (.+)$/gm, '<h3>$1</h3>').replace(/^## (.+)$/gm, '<h2>$1</h2>').replace(/^# (.+)$/gm, '<h1>$1</h1>');
     h = h.replace(/`([^`\n]+)`/g, '<code>$1</code>');
     h = h.replace(/\*\*([^*\n]+)\*\*/g, '<b>$1</b>').replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<i>$2</i>');
-    h = h.replace(/^\s*[-*] (.+)$/gm, '<li>$1</li>').replace(/(<li>[\s\S]*?<\/li>)(?=\n?<li>)/g, '$1');
+    h = h.replace(/^\s*[-*] (.+)$/gm, '<li>$1</li>');
     h = h.replace(/(?:<li>.*<\/li>\n?)+/g, m => '<ul>' + m + '</ul>');
     return h;
   }).join('');
@@ -460,7 +460,7 @@ async function send() {
   $('messages').appendChild(aDiv);
   scrollBottom();
 
-  let fullThink = '', fullText = '', usage = null;
+  let fullThink = '', fullText = '', usage = null, finishReason = null;
   abortCtl = new AbortController();
   const t0 = performance.now();
   try {
@@ -473,7 +473,7 @@ async function send() {
         messages: history,
         stream: true,
         temperature: parseFloat($('temp').value || '0.7'),
-        max_tokens: parseInt($('maxTok').value || '2048', 10),
+        max_tokens: parseInt($('maxTok').value || '8192', 10),
         chat_template_kwargs: { reasoning_effort: $('effort').value }
       })
     });
@@ -494,6 +494,7 @@ async function send() {
         try {
           const obj = JSON.parse(data);
           if (obj.usage && typeof obj.usage.tokens_per_sec === 'number') usage = obj.usage;
+          if (obj.choices?.[0]?.finish_reason) finishReason = obj.choices[0].finish_reason;
           const d = obj.choices?.[0]?.delta || {};
           if (d.reasoning_content) fullThink += d.reasoning_content;
           if (d.content) fullText += d.content;
@@ -516,6 +517,14 @@ async function send() {
       meta.textContent = `~${(approxTok / secs).toFixed(1)} tok/s · ${secs.toFixed(1)} s`;
     }
     aDiv.appendChild(meta);
+    if (finishReason === 'length') {
+      const cut = document.createElement('div');
+      cut.className = 'note';
+      cut.style.marginTop = '6px';
+      cut.style.color = '#ffb454';
+      cut.textContent = 'Reply stopped at the token limit and is incomplete. Raise Max tok or send "continue".';
+      aDiv.appendChild(cut);
+    }
     history.push({role:'assistant', content: fullText, reasoning_content: fullThink});
   } catch (e) {
     if (e && e.name === 'AbortError') {
@@ -588,7 +597,8 @@ function updateTelemetry(t) {
 
 function connectTelemetry() {
   try {
-    const es = new EventSource('/api/telemetry/stream');
+    const url = API_KEY ? '/api/telemetry/stream?api_key=' + encodeURIComponent(API_KEY) : '/api/telemetry/stream';
+    const es = new EventSource(url);
     es.onmessage = ev => { try { updateTelemetry(JSON.parse(ev.data)); } catch {} };
     es.onerror = () => { es.close(); setInterval(pollTelemetry, 1000); };
   } catch { setInterval(pollTelemetry, 1000); }

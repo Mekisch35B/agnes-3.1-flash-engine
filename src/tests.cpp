@@ -353,6 +353,46 @@ static void test_json_grammar() {
     std::printf("[PASS] JSON grammar prefix validator\n");
 }
 
+static void test_ngram_eos_shift() {
+    const std::string path = "/tmp/agnes_test_ngram.bin";
+    NgramBlobHeader hdr{};
+    hdr.magic = kPackMagicNgram;
+    hdr.version = 1;
+    hdr.total_rows = 64;
+    hdr.row_bytes = sizeof(RowQ8_NG);
+    hdr.data_offset = sizeof(hdr);
+    hdr.layer_multipliers[0] = 3;
+    hdr.layer_multipliers[1] = 5;
+    hdr.layer_multipliers[2] = 7;
+    for (int h = 0; h < kNgramNumHeads; ++h) {
+        hdr.head_vocab_sizes[h] = 4;
+        hdr.head_offsets[h] = h * 4;
+    }
+    std::vector<RowQ8_NG> rows(hdr.total_rows);
+    {
+        FILE* f = std::fopen(path.c_str(), "wb");
+        assert(f != nullptr);
+        assert(std::fwrite(&hdr, sizeof(hdr), 1, f) == 1);
+        assert(std::fwrite(rows.data(), sizeof(RowQ8_NG), rows.size(), f) == rows.size());
+        std::fclose(f);
+    }
+    NgramStore ns;
+    std::string err;
+    assert(ns.open(path, 1, &err));
+    int64_t a[kNgramNumHeads]{}, b[kNgramNumHeads]{}, c[kNgramNumHeads]{};
+    // When curr_id is EOS, shifted history stops at EOS regardless of prev1/prev2.
+    ns.compute_ngram_ids(11, 22, kTokEndOfText, a);
+    ns.compute_ngram_ids(kTokEndOfText, kTokEndOfText, kTokEndOfText, b);
+    for (int h = 0; h < kNgramNumHeads; ++h) assert(a[h] == b[h]);
+    // When prev1 is EOS, prev2 must also collapse to EOS.
+    ns.compute_ngram_ids(99, kTokEndOfText, 7, a);
+    ns.compute_ngram_ids(kTokEndOfText, kTokEndOfText, 7, c);
+    for (int h = 0; h < kNgramNumHeads; ++h) assert(a[h] == c[h]);
+    ns.close();
+    std::remove(path.c_str());
+    std::printf("[PASS] NgramStore EOS shift boundary (curr_id==EOS & prev1_id==EOS)\n");
+}
+
 int main() {
     std::printf("=== Agnes-3.1-Flash Engine Unit Tests ===\n");
     test_layer_mapping();
@@ -363,6 +403,7 @@ int main() {
     test_image_decode();
     test_vision_cache();
     test_expert_reader();
+    test_ngram_eos_shift();
     test_batched_gemv();
     test_json_grammar();
     std::printf("All tests passed!\n");

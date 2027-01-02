@@ -279,6 +279,7 @@ static bool run_python_decode(const std::string& b64, std::vector<uint8_t>& out,
     }
     ::close(in_p[1]);
     out.clear();
+    constexpr size_t kMaxDecodedBytes = 64ULL << 20;
     uint8_t buf[65536];
     for (;;) {
         ssize_t r = ::read(out_p[0], buf, sizeof(buf));
@@ -287,6 +288,13 @@ static bool run_python_decode(const std::string& b64, std::vector<uint8_t>& out,
             break;
         }
         if (r == 0) break;
+        if (out.size() + static_cast<size_t>(r) > kMaxDecodedBytes) {
+            ::close(out_p[0]);
+            int st = 0;
+            while (::waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            if (err) *err = "decoded image exceeded maximum allowed size";
+            return false;
+        }
         out.insert(out.end(), buf, buf + r);
     }
     ::close(out_p[0]);
@@ -313,7 +321,8 @@ bool VisionEncoder::decode_image_rgb(const std::string& data_uri, std::vector<ui
     int32_t dims[2] = {0, 0};
     std::memcpy(dims, decoded.data(), 8);
     gh = dims[0]; gw = dims[1];
-    if (gh <= 0 || gw <= 0 || (gh % 2) != 0 || (gw % 2) != 0) {
+    if (gh <= 0 || gw <= 0 || (gh % 2) != 0 || (gw % 2) != 0 ||
+        static_cast<int64_t>(gh) * gw > 16384) {
         if (err) *err = "bad decoded image dimensions";
         return false;
     }
@@ -411,9 +420,7 @@ bool VisionEncoder::encode_data_uri(const std::string& data_uri, VisionResult& o
             const float* xp = patches.data() + static_cast<size_t>(p) * 1536;
             for (int o = 0; o < d; ++o) {
                 const float* wo = pe_w + static_cast<size_t>(o) * 1536;
-                float acc = pe_b[o];
-                for (int k = 0; k < 1536; ++k) acc += wo[k] * xp[k];
-                h[static_cast<size_t>(p) * d + o] = acc;
+                h[static_cast<size_t>(p) * d + o] = pe_b[o] + dot_f32(wo, xp, 1536);
             }
         }
     });
